@@ -6,3 +6,4 @@ pytesseract
 yt-dlp[default]
 python-pptx
 reportlab
+nodejs-wheel>=24,<25

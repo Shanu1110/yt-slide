@@ -168,11 +168,15 @@ def download_video(url, progress_callback, cancel_event, directory):
     opts = {
         "format": "bestvideo[ext=mp4][height<=720]/best[ext=mp4][height<=720]",
         "outtmpl": str(target), "noplaylist": True, "quiet": True,
-        "max_filesize": byte_limit, "socket_timeout": 20, "retries": 2,
+        "max_filesize": byte_limit, "retries": 2,
         "progress_hooks": [progress], "cachedir": False,
+        "js_runtimes": {"node": {}, "deno": {}},
+        "check_formats": True,
+        "skip_unavailable_fragments": False,
+        "socket_timeout": 20,
     }
     with youtube_dl.YoutubeDL(opts) as downloader:
-        info = downloader.extract_info(_validate_youtube_url(url), download=False)
+        info = downloader.extract_info(_validate_youtube_url(url), download=False, process=False)
         duration = info.get("duration")
         if info.get("is_live") or not duration or not math.isfinite(duration) or duration <= 0:
             raise ValueError("Choose a completed recording with a known duration.")
@@ -756,6 +760,19 @@ def _process_video_job(url, options, job):
             exports = None  # Session now owns the temporary files.
     except ProcessingCancelled:
         _update_job(job, status="cancelled", message="Processing cancelled.")
+    except youtube_dl.utils.DownloadError as error:
+        reason = str(error).lower()
+        if "bot" in reason or "sign in" in reason:
+            detail = "YouTube requires sign-in from this server."
+        elif "403" in reason:
+            detail = "YouTube denied access to the video stream (403)."
+        elif "format" in reason:
+            detail = "No playable MP4 stream is available from this server."
+        elif "429" in reason:
+            detail = "YouTube is limiting requests. Please try again later."
+        else:
+            detail = "YouTube could not deliver this video to the server."
+        _update_job(job, status="error", message=detail + " Upload an authorized MP4 copy instead. The video length is not the cause.")
     except Exception as error:
         logger.exception("Video processing failed while %s", stage)
         detail = str(error) if isinstance(error, ValueError) or not HOSTED else "Try a shorter MP4 upload. Some YouTube videos are unavailable from this server."
