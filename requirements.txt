@@ -1,0 +1,8 @@
+streamlit>=1.49,<2
+opencv-python-headless<5
+numpy
+Pillow
+pytesseract
+yt-dlp[default]
+python-pptx
+reportlab

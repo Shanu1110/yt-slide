@@ -1,0 +1,26 @@
+# SlideNotes
+
+Convert a tutorial you have permission to process into a widescreen PowerPoint deck and landscape PDF. The slides are screenshots. Optional English OCR adds searchable text to the PDF, speaker notes to PowerPoint and a plain text download.
+
+## Run locally
+
+Install Python 3.12 or 3.13, FFmpeg (including ffprobe), and Tesseract with English language data. Put the executables on PATH.
+
+~~~sh
+python -m pip install -r requirements.txt
+python -m streamlit run app.py
+~~~
+
+Run tests with `python -m unittest test_app`. The default profile limits recordings to one hour, 180 captures, 200 MB per MP4 upload and 1 GB per YouTube download. Set HOSTED=0 only on a personal machine for higher limits.
+
+## Deploy on Streamlit Community Cloud
+
+Choose this GitHub repository, branch main, entry file app.py and Python 3.12. packages.txt supplies system dependencies. No API keys are required. The app processes one job at a time per process. Large files, OCR and concurrent sessions can exceed free hosting resources.
+
+## Capture settings
+
+Start at half-second sampling and a half-second lead. A pause of two samples generally produces a capture. Continuous changes get checkpoints every ten seconds. Lower sensitivity for cursor movement or camera noise. A fixed webcam corner mask ignores changes there and can hide important edits from detection. It does not erase the speaker from the screenshot. Quick flashes and obscured content may be missed.
+
+## Privacy and availability
+
+The server processes video files in a temporary job folder and removes it on normal job exit. Uploads and exports can remain in session memory. Download files to your device before leaving. There is no permanent export library. Use local mode for confidential material. YouTube may block hosted requests or require additional runtime support. Use an authorized MP4 if that happens.

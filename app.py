@@ -1,0 +1,1028 @@
+import io, hashlib, logging, math, os, shutil, subprocess, tempfile, threading, time
+from pathlib import Path
+from urllib.parse import urlparse
+import cv2
+import numpy as np
+import pytesseract
+import streamlit as st
+import yt_dlp as youtube_dl
+from PIL import Image
+from pptx import Presentation
+from pptx.util import Inches
+from reportlab.lib.utils import ImageReader
+from reportlab.pdfgen import canvas
+
+
+logger = logging.getLogger(__name__)
+
+import re
+from urllib.parse import parse_qs
+from limits import JOB_SEMAPHORE
+
+HOSTED = os.getenv("HOSTED", "1") == "1"
+MAX_DOWNLOAD_BYTES = (1 if HOSTED else 20) * 1024**3
+MAX_SLIDES = 180 if HOSTED else 1200
+cv2.setNumThreads(2)
+
+
+class ProcessingCancelled(Exception):
+    pass
+
+
+class FrameCollection:
+    """Loads sampled frames from disk on demand instead of retaining all in RAM."""
+
+    def __init__(self, entries):
+        self.entries = entries
+
+    def __len__(self):
+        return len(self.entries)
+
+    def __getitem__(self, index):
+        timestamp, path = self.entries[index]
+        frame = cv2.imread(str(path))
+        if frame is None:
+            raise RuntimeError(f"Could not read sampled frame: {path}")
+        return timestamp, frame
+
+    def __iter__(self):
+        for index in range(len(self.entries)):
+            yield self[index]
+
+
+def _check_cancelled(cancel_event):
+    if cancel_event and cancel_event.is_set():
+        raise ProcessingCancelled()
+
+def _update_job(job, **updates):
+    with job["lock"]:
+        job.update(updates)
+
+def _validate_youtube_url(url):
+
+
+    parsed = urlparse(url.strip())
+    hostname = (parsed.hostname or "").lower()
+    video_id = ""
+    parts = parsed.path.strip("/").split("/")
+    if hostname == "youtu.be":
+        video_id = parts[0]
+    elif hostname in {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "www.youtube-nocookie.com"}:
+        if parts == ["watch"]:
+            video_id = parse_qs(parsed.query).get("v", [""])[0]
+        elif len(parts) == 2 and parts[0] in {"shorts", "embed", "live"}:
+            video_id = parts[1]
+    if parsed.scheme not in {"http", "https"} or not re.fullmatch(r"[a-zA-Z0-9_-]{11}", video_id):
+        raise ValueError("Enter a single YouTube video link.")
+    return "https://www.youtube.com/watch?v=" + video_id
+
+
+def configure_local_tools():
+    paths_to_add = []
+    tesseract_candidates = [
+        shutil.which("tesseract"),
+        r"C:\Program Files\Tesseract-OCR\tesseract.exe",
+        r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
+    ]
+    tesseract_path = next(
+        (path for path in tesseract_candidates if path and os.path.isfile(path)),
+        None,
+    )
+    if tesseract_path:
+        pytesseract.pytesseract.tesseract_cmd = tesseract_path
+        paths_to_add.append(os.path.dirname(tesseract_path))
+
+    ffmpeg_candidates = [shutil.which("ffmpeg")]
+    winget_packages = Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "WinGet" / "Packages"
+    if winget_packages.is_dir():
+        ffmpeg_candidates.extend(
+            str(path)
+            for package in winget_packages.glob("Gyan.FFmpeg*")
+            for path in package.glob("**/bin/ffmpeg.exe")
+        )
+    ffmpeg_path = next(
+        (path for path in ffmpeg_candidates if path and os.path.isfile(path)),
+        None,
+    )
+    if ffmpeg_path:
+        paths_to_add.append(os.path.dirname(ffmpeg_path))
+
+    if paths_to_add:
+        existing_paths = os.environ.get("PATH", "").split(os.pathsep)
+        for path in paths_to_add:
+            if path not in existing_paths:
+                existing_paths.append(path)
+        os.environ["PATH"] = os.pathsep.join(existing_paths)
+
+    return ffmpeg_path
+
+
+FFMPEG_PATH = configure_local_tools()
+
+
+def load_face_cascade():
+    detector = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+    return None if detector.empty() else detector
+
+FACE_CASCADE = load_face_cascade()
+
+def download_video(url, progress_callback, cancel_event, max_duration_seconds, directory):
+    def progress(data):
+        _check_cancelled(cancel_event)
+        size = data.get("downloaded_bytes") or 0
+        if size > MAX_DOWNLOAD_BYTES:
+            raise ValueError("Video exceeds the download limit.")
+        total = data.get("total_bytes") or data.get("total_bytes_estimate")
+        progress_callback(dict(status="downloading", downloaded=size, total=total,
+                               percent=min(size / total, 1) if total else None,
+                               speed=data.get("speed"), eta=data.get("eta")))
+
+    target = Path(directory) / "source.mp4"
+    opts = {
+        "format": "bestvideo[ext=mp4][height<=720]/best[ext=mp4][height<=720]",
+        "outtmpl": str(target), "noplaylist": True, "quiet": True,
+        "max_filesize": MAX_DOWNLOAD_BYTES, "socket_timeout": 20, "retries": 2,
+        "progress_hooks": [progress], "cachedir": False,
+    }
+    with youtube_dl.YoutubeDL(opts) as downloader:
+        info = downloader.extract_info(_validate_youtube_url(url), download=False)
+        duration = info.get("duration")
+        if info.get("is_live") or not duration or duration > max_duration_seconds:
+            raise ValueError("Choose a completed recording within the duration limit.")
+        _check_cancelled(cancel_event)
+        downloader.process_ie_result(info, download=True)
+    if not target.exists() or target.stat().st_size > MAX_DOWNLOAD_BYTES:
+        raise ValueError("No recording within the download limit was available.")
+    return str(target), duration
+
+
+def extract_frames(
+    video_path, output_dir, frame_interval_seconds, progress_callback=None, cancel_event=None, duration_seconds=None):
+
+
+    if not FFMPEG_PATH:
+        raise RuntimeError("FFmpeg was not found. Install FFmpeg or add it to PATH.")
+
+    os.makedirs(output_dir, exist_ok=True)
+    output_pattern = os.path.join(output_dir, "thumbnail_%06d.jpg")
+    command = [
+        FFMPEG_PATH,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-protocol_whitelist", "file", "-f", "mov", "-threads", "2",
+        "-i",
+        video_path,
+        "-t", str(duration_seconds or 43200),
+        "-map", "0:v:0", "-an", "-sn",
+        "-vf",
+        f"fps={1 / frame_interval_seconds:g}:round=up,scale=1280:720:force_original_aspect_ratio=decrease",
+        "-q:v",
+        "3",
+        "-progress",
+        "pipe:1",
+        "-nostats",
+        "-start_number",
+        "0",
+        output_pattern,
+    ]
+    process = subprocess.Popen(
+        command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+    )
+    recent_output = []
+
+    def read_progress():
+        if process.stdout is None:
+            return
+        for line in process.stdout:
+            line = line.strip()
+            if "=" not in line:
+                recent_output.append(line)
+                del recent_output[:-20]
+                continue
+            key, value = line.split("=", 1)
+            if key == "out_time_ms" and duration_seconds and progress_callback:
+                try:
+                    fraction = min(1.0, int(value) / (duration_seconds * 1_000_000))
+                    progress_callback(fraction)
+                except ValueError:
+                    logger.debug("Ignoring invalid FFmpeg progress value: %s", value)
+
+    reader = threading.Thread(target=read_progress, daemon=True)
+    reader.start()
+    try:
+        while process.poll() is None:
+            if cancel_event is not None and cancel_event.wait(0.25):
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+                raise ProcessingCancelled("Processing was cancelled.")
+        reader.join()
+        if process.returncode:
+            detail = "\n".join(recent_output).strip() or "No FFmpeg error details were provided."
+            raise RuntimeError(f"FFmpeg failed to extract thumbnails: {detail}")
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        reader.join(timeout=1)
+        if process.stdout:
+            process.stdout.close()
+
+    entries = [
+        (i * frame_interval_seconds, path)
+        for i, path in enumerate(sorted(Path(output_dir).glob("thumbnail_*.jpg")))
+    ]
+    return FrameCollection(entries)
+
+def is_full_screen_face(frame):
+    if FACE_CASCADE is None:
+        return False
+    gray = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (320, 180))
+    return len(FACE_CASCADE.detectMultiScale(gray, 1.12, 6, minSize=(78, 78))) > 0
+
+def detect_slide_crop(frame, trim_borders=True, enable_perspective=False):
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    h, w = gray.shape
+    if enable_perspective:
+        contours, _ = cv2.findContours(cv2.Canny(gray, 50, 150), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for contour in sorted(contours, key=cv2.contourArea, reverse=True):
+            if cv2.contourArea(contour) < .55*w*h:
+                break
+            quad = cv2.approxPolyDP(contour, .02*cv2.arcLength(contour, True), True)
+            if len(quad)==4 and cv2.isContourConvex(quad):
+                pts = quad.reshape(4,2).astype(np.float32)
+                pts = np.roll(pts, -pts.sum(axis=1).argmin(), axis=0)
+                if pts[1,0] < pts[-1,0]:
+                    pts = pts[[0,3,2,1]]
+                target = np.float32([[0,0],[w-1,0],[w-1,h-1],[0,h-1]])
+                return cv2.warpPerspective(frame, cv2.getPerspectiveTransform(pts,target), (w,h)), True
+    if trim_borders:
+        x,y,cw,ch = cv2.boundingRect(cv2.threshold(gray, 15, 255, cv2.THRESH_BINARY)[1])
+        if cw >= .7*w and ch >= .7*h:
+            return frame[y:y+ch,x:x+cw], True
+    return frame, False
+
+def build_presenter_mask(
+
+
+    frames, location_mode="auto", analysis_size=(640, 360), cancel_event=None
+):
+    """Constructs a binary mask of the presenter / webcam region to ignore its motion.
+    
+    Combines:
+    1. Face detection via Haar cascade across sampled frames.
+    2. Temporal motion frequency analysis (identifies corner regions that move continuously).
+    3. Manual corner override if chosen by the user.
+    """
+    w, h = analysis_size
+    mask = np.zeros((h, w), dtype=np.uint8)
+
+    mode = location_mode.lower()
+    if "none" in mode:
+        return mask
+
+    # Manual corner overrides
+    if "bottom-right" in mode:
+        mask[int(h * 0.50) :, int(w * 0.65) :] = 255
+        return mask
+    elif "top-right" in mode:
+        mask[: int(h * 0.50), int(w * 0.65) :] = 255
+        return mask
+    elif "bottom-left" in mode:
+        mask[int(h * 0.50) :, : int(w * 0.35)] = 255
+        return mask
+    elif "top-left" in mode:
+        mask[: int(h * 0.50), : int(w * 0.35)] = 255
+        return mask
+
+    # Auto-detection mode:
+    # 1. Face detection across sampled frames
+    sample_indices = np.linspace(0, len(frames) - 1, min(len(frames), 25), dtype=int)
+    face_counts = np.zeros((h, w), dtype=np.float32)
+
+    for idx in sample_indices:
+        _check_cancelled(cancel_event)
+        frame = frames[idx][1]
+        fh, fw = frame.shape[:2]
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        min_s = max(20, int(min(fw, fh) * 0.03))
+        max_s = int(min(fw, fh) * 0.50)
+        if FACE_CASCADE is not None:
+            faces = FACE_CASCADE.detectMultiScale(
+                gray,
+                scaleFactor=1.1,
+                minNeighbors=4,
+                minSize=(min_s, min_s),
+                maxSize=(max_s, max_s),
+            )
+            for (x, y, fw_box, fh_box) in faces:
+                pad_x = int(fw_box * 0.55)
+                pad_y_top = int(fh_box * 0.45)
+                pad_y_bot = int(fh_box * 0.90)
+                x1 = int(max(0, x - pad_x) * w / fw)
+                y1 = int(max(0, y - pad_y_top) * h / fh)
+                x2 = int(min(fw, x + fw_box + pad_x) * w / fw)
+                y2 = int(min(fh, y + fh_box + pad_y_bot) * h / fh)
+                face_counts[y1:y2, x1:x2] += 1
+
+    if len(sample_indices) >= 3:
+        mask[face_counts >= max(2,len(sample_indices)*.3)] = 255
+        previous = None
+        motion = np.zeros_like(face_counts)
+        for i in sample_indices:
+            _check_cancelled(cancel_event)
+            gray = cv2.resize(cv2.cvtColor(frames[i][1],cv2.COLOR_BGR2GRAY), (w,h))
+            if previous is not None:
+                motion += cv2.absdiff(previous,gray) > 22
+            previous = gray
+        for x in (0,w*3//4):
+            for y in (0,h*2//3):
+                region = motion[y:y+h//3,x:x+w//4]
+                if region.mean() > max(.12*len(sample_indices), 3*motion.mean()):
+                    mask[y:y+h//3,x:x+w//4] = 255
+    return mask
+
+def frame_change_score(previous, current, presenter_mask=None):
+
+
+    """Computes a difference score between frames sensitive to small text/image changes.
+    
+    Operates at 640x360 resolution with optional presenter masking to eliminate presenter
+    talking motion while picking up even single lines of text, bullets, or diagram updates.
+    """
+    comparison_size = (640, 360)
+    previous_gray = cv2.cvtColor(previous, cv2.COLOR_BGR2GRAY)
+    current_gray = cv2.cvtColor(current, cv2.COLOR_BGR2GRAY)
+    previous_small = cv2.resize(previous_gray, comparison_size)
+    current_small = cv2.resize(current_gray, comparison_size)
+    difference = cv2.absdiff(previous_small, current_small)
+
+    if presenter_mask is not None and np.any(presenter_mask):
+        difference[presenter_mask > 0] = 0
+
+    mad = float(cv2.mean(difference)[0]) / 255.0
+    sig_pixels = float(np.mean(difference > 18))
+    return mad + 3.5 * sig_pixels
+
+
+def are_slides_duplicate(slide1, slide2, presenter_mask=None, max_diff=0.0020):
+    """Returns True if two slide frames are visually identical within threshold."""
+    return frame_change_score(slide1, slide2, presenter_mask=presenter_mask) < max_diff
+
+
+def is_near_black_frame(frame):
+    """Rejects near-black transition frames without excluding dark presentation slides."""
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    sample = cv2.resize(gray, (160, 90))
+    return float(np.mean(sample)) < 10 and float(np.percentile(sample, 99.9)) < 25
+
+
+def detect_slide_changes(
+    frames,
+    sensitivity=5,
+    deduplicate=True,
+    presenter_mask=None,
+    cancel_event=None,
+    pre_change_seconds=2,
+):
+    """Keep stable runs, with checkpoints for uninterrupted writing or scrolling."""
+    if not frames:
+        return []
+    threshold = {1: .12, 2: .05, 3: .018, 4: .007, 5: .002}[sensitivity]
+    selected = []
+    previous_capture = None
+    seen = set()
+
+    def capture(index):
+        nonlocal previous_capture
+        timestamp, frame = frames[index]
+        if is_near_black_frame(frame):
+            return
+        if deduplicate:
+            small = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (640, 360))
+            if presenter_mask is not None:
+                small[presenter_mask > 0] = 0
+            fingerprint = hashlib.sha256(small).digest()
+            if fingerprint in seen:
+                return
+            seen.add(fingerprint)
+            if previous_capture is not None and are_slides_duplicate(previous_capture, frame, presenter_mask, .0015):
+                return
+        if len(selected) >= MAX_SLIDES:
+            raise ValueError("Too many captures. Lower sensitivity or use a shorter recording.")
+        previous_capture = frame
+        selected.append(index)
+
+    start = 0
+    times = []
+    previous = anchor = None
+    last_capture = -float("inf")
+    for i in range(len(frames)):
+        _check_cancelled(cancel_event)
+        t, current = frames[i]
+        times.append(t)
+        if previous is None:
+            anchor = previous = current
+            continue
+        delta = frame_change_score(previous, current, presenter_mask)
+        changed = delta >= threshold
+        if not changed and t - times[start] >= 5:
+            changed = frame_change_score(anchor, current, presenter_mask) >= threshold * 2
+        if changed:
+            # Two matching samples indicate a pause. Skip isolated transition frames.
+            if i - start >= 2 or start == 0:
+                target = t - pre_change_seconds
+                capture(min(range(start, i), key=lambda k: abs(times[k] - target)))
+                last_capture = times[i-1]
+            elif times[i-1] - last_capture >= 10:
+                capture(i-1)
+                last_capture = times[i-1]
+            start, anchor = i, current
+        previous = current
+    capture(len(frames)-1)
+    if isinstance(frames, FrameCollection):
+        return FrameCollection([frames.entries[i] for i in selected])
+    return [frames[i] for i in selected]
+
+
+def format_timestamp(seconds):
+    hours = int(seconds // 3600)
+    minutes = int((seconds % 3600) // 60)
+    second_value = float(seconds % 60)
+    secs = (
+        f"{int(second_value):02d}"
+        if second_value.is_integer()
+        else f"{second_value:04.1f}"
+    )
+    if hours > 0:
+        return f"{hours:02d}:{minutes:02d}:{secs}"
+    return f"{minutes:02d}:{secs}"
+
+
+def extract_text_from_slides(slides, cancel_event=None, progress_callback=None):
+    slide_texts = []
+    for index, (timestamp, slide) in enumerate(slides):
+        _check_cancelled(cancel_event)
+        rgb_image = cv2.cvtColor(slide, cv2.COLOR_BGR2RGB)
+        pil_image = Image.fromarray(rgb_image)
+        image_buffer = io.BytesIO()
+        pil_image.save(image_buffer, format="JPEG", quality=94)
+        text = pytesseract.image_to_string(pil_image).strip()
+        slide_texts.append((timestamp, image_buffer.getvalue(), text))
+        if progress_callback and (index % 10 == 0 or index == len(slides) - 1):
+            progress_callback((index + 1) / len(slides), index + 1, len(slides))
+    return slide_texts
+
+
+def create_ppt(slide_texts):
+    presentation = Presentation()
+    presentation.slide_width = Inches(13.333)
+    slide_width = presentation.slide_width
+    slide_height = presentation.slide_height
+    margin = Inches(0.35)
+    available_width = slide_width - 2 * margin
+    available_height = slide_height - 2 * margin
+
+    for timestamp, image_bytes, notes in slide_texts:
+        slide = presentation.slides.add_slide(presentation.slide_layouts[6])
+        slide.notes_slide.notes_text_frame.text = format_timestamp(timestamp) + "\n" + notes
+        image = Image.open(io.BytesIO(image_bytes))
+        image_ratio = image.width / image.height
+        picture_width = available_width
+        picture_height = int(picture_width / image_ratio)
+        if picture_height > available_height:
+            picture_height = available_height
+            picture_width = int(picture_height * image_ratio)
+        slide.shapes.add_picture(
+            io.BytesIO(image_bytes),
+            int((slide_width - picture_width) / 2),
+            int((slide_height - picture_height) / 2),
+            width=picture_width,
+            height=picture_height,
+        )
+
+    output = io.BytesIO()
+    presentation.save(output)
+    return output.getvalue()
+
+
+def create_pdf(slide_texts):
+    page_width, page_height = 960, 564
+    margin = 24
+    output = io.BytesIO()
+    pdf = canvas.Canvas(output, pagesize=(page_width, page_height))
+
+    for timestamp, image_bytes, notes in slide_texts:
+        image = Image.open(io.BytesIO(image_bytes))
+        image_width, image_height = image.size
+        scale = min(
+            (page_width - 2 * margin) / image_width,
+            (page_height - 2 * margin) / image_height,
+        )
+        draw_width = image_width * scale
+        draw_height = image_height * scale
+        pdf.drawImage(
+            ImageReader(io.BytesIO(image_bytes)),
+            (page_width - draw_width) / 2,
+            (page_height - draw_height) / 2,
+            width=draw_width,
+            height=draw_height,
+        )
+        pdf.drawString(24, 8, format_timestamp(timestamp))
+        if notes:
+            layer = pdf.beginText(24, page_height - 24)
+            layer.setTextRenderMode(3)
+            layer.setFont("Helvetica", 3)
+            layer.textLines(notes)
+            pdf.drawText(layer)
+        pdf.showPage()
+    pdf.save()
+    return output.getvalue()
+
+
+def _process_video_job(url, options, job):
+    timings = {}
+    stage_started = time.monotonic()
+    stage = "validating the video URL"
+
+    def set_stage(name):
+        nonlocal stage, stage_started
+        if stage:
+            timings[stage] = timings.get(stage, 0) + time.monotonic() - stage_started
+        stage = name
+        stage_started = time.monotonic()
+        _update_job(job, stage=stage, progress=None, message="")
+
+    def download_progress(details):
+        if details["status"] == "downloading":
+            total = details.get("total")
+            message = (
+                f"{details['downloaded'] / 1024**2:.1f} MB"
+                + (f" / {total / 1024**2:.1f} MB" if total else " downloaded")
+            )
+            speed = details.get("speed")
+            eta = details.get("eta")
+            if speed:
+                message += f" · {speed / 1024**2:.2f} MB/s"
+            if eta is not None:
+                message += f" · ETA {int(eta)}s"
+            _update_job(
+                job,
+                progress=details.get("percent"),
+                message=message,
+            )
+
+
+    semaphore_acquired = False
+    try:
+        while not JOB_SEMAPHORE.acquire(timeout=0.25):
+            _check_cancelled(job["cancel_event"])
+            _update_job(job, stage="waiting for another processing job")
+        semaphore_acquired = True
+        _check_cancelled(job["cancel_event"])
+        if not FFMPEG_PATH:
+            raise RuntimeError("FFmpeg was not found. Install FFmpeg and restart the app.")
+
+        with tempfile.TemporaryDirectory(prefix="yt-slide-job-") as temp_dir:
+            upload = options.pop("upload", None)
+            if upload is not None:
+                set_stage("checking uploaded recording")
+                video_path = str(Path(temp_dir) / "source.mp4")
+                Path(video_path).write_bytes(upload.getbuffer())
+                del upload
+                probe = subprocess.run([
+                    shutil.which("ffprobe") or str(Path(FFMPEG_PATH).with_name("ffprobe.exe")),
+                    "-v", "error", "-protocol_whitelist", "file", "-f", "mov",
+                    "-show_entries", "format=duration", "-of", "csv=p=0", video_path
+                ], capture_output=True, timeout=20, check=True)
+                duration = float(probe.stdout)
+                if not 0 < duration <= options["max_duration_seconds"]:
+                    raise ValueError("Choose an MP4 within the duration limit.")
+            else:
+                set_stage("downloading video (up to 720p)")
+                video_path, duration = download_video(
+                    url, download_progress, job["cancel_event"], options["max_duration_seconds"], temp_dir
+                )
+
+            set_stage("extracting sampled frames")
+            thumbnail_dir = os.path.join(temp_dir, "thumbnails")
+            estimated_frame_count = (
+                int(duration / options["frame_interval"]) + 1 if duration else 0
+            )
+            estimated_temporary_bytes = estimated_frame_count * 256 * 1024
+            free_space = shutil.disk_usage(temp_dir).free
+            if (
+                estimated_frame_count
+                and free_space < estimated_temporary_bytes + 512 * 1024**2
+            ):
+                raise OSError(
+                    "Not enough temporary disk space for the sampled frames. "
+                    "Increase the sampling interval or free disk space."
+                )
+
+            def extraction_progress(fraction):
+                _update_job(
+                    job,
+                    progress=fraction,
+                    message=f"{fraction * 100:.0f}% of the video scanned",
+                )
+
+            frames = extract_frames(
+                video_path,
+                thumbnail_dir,
+                options["frame_interval"],
+                progress_callback=extraction_progress,
+                cancel_event=job["cancel_event"],
+                duration_seconds=duration,
+            )
+            if not frames:
+                raise RuntimeError("FFmpeg did not extract any frames from this video.")
+
+            set_stage("filtering sampled frames")
+            processed_dir = Path(temp_dir) / "processed"
+            processed_dir.mkdir()
+            candidate_entries = []
+            total_frames = len(frames)
+            for index in range(total_frames):
+                _check_cancelled(job["cancel_event"])
+                timestamp, frame = frames[index]
+                if options["filter_faces"] and is_full_screen_face(frame):
+                    continue
+                processed_frame, _ = detect_slide_crop(
+                    frame,
+                    trim_borders=options["trim_borders"],
+                    enable_perspective=options["enable_perspective"],
+                )
+                processed_path = processed_dir / f"frame_{index:06d}.jpg"
+                if not cv2.imwrite(
+                    str(processed_path),
+                    processed_frame,
+                    [cv2.IMWRITE_JPEG_QUALITY, 92],
+                ):
+                    raise RuntimeError(f"Could not save processed frame {processed_path}.")
+                candidate_entries.append((timestamp, processed_path))
+                Path(frames.entries[index][1]).unlink(missing_ok=True)
+                if index % 20 == 0 or index == total_frames - 1:
+                    _update_job(
+                        job,
+                        progress=(index + 1) / total_frames,
+                        message=f"{index + 1:,} / {total_frames:,} frames",
+                    )
+
+            slide_candidates = FrameCollection(candidate_entries)
+            if not slide_candidates:
+                raise RuntimeError("No frames remained after filtering full-screen faces.")
+
+            presenter_mask = None
+            if options["ignore_presenter"]:
+                set_stage("analyzing presenter / webcam zone")
+                presenter_mask = build_presenter_mask(
+                    slide_candidates,
+                    location_mode=options["presenter_location"],
+                    cancel_event=job["cancel_event"],
+                )
+
+            set_stage("detecting unique slide changes")
+            unique_slides = detect_slide_changes(
+                slide_candidates,
+                sensitivity=options["sensitivity"],
+                deduplicate=options["deduplicate"],
+                presenter_mask=presenter_mask,
+                cancel_event=job["cancel_event"],
+                pre_change_seconds=options["pre_change_seconds"],
+            )
+            if not unique_slides:
+                raise RuntimeError("No unique slides detected.")
+
+            set_stage("preparing slide images")
+            slide_texts = []
+            total_slides = len(unique_slides)
+            for index, (timestamp, slide) in enumerate([] if options["extract_ocr"] else unique_slides):
+                _check_cancelled(job["cancel_event"])
+                pil_image = Image.fromarray(cv2.cvtColor(slide, cv2.COLOR_BGR2RGB))
+                image_buffer = io.BytesIO()
+                pil_image.save(image_buffer, format="JPEG", quality=94)
+                slide_texts.append((timestamp, image_buffer.getvalue(), ""))
+                if index % 10 == 0 or index == total_slides - 1:
+                    _update_job(
+                        job,
+                        progress=(index + 1) / total_slides,
+                        message=f"{index + 1:,} / {total_slides:,} slides",
+                    )
+
+            if options["extract_ocr"]:
+                set_stage("extracting slide text with OCR")
+
+                def ocr_progress(fraction, completed, total):
+                    _update_job(
+                        job,
+                        progress=fraction,
+                        message=f"{completed:,} / {total:,} slides",
+                    )
+
+                slide_texts = extract_text_from_slides(
+                    unique_slides,
+                    cancel_event=job["cancel_event"],
+                    progress_callback=ocr_progress,
+                )
+
+            set_stage("creating PowerPoint and PDF")
+            presentation_bytes = create_ppt(slide_texts)
+            _check_cancelled(job["cancel_event"])
+            pdf_bytes = create_pdf(slide_texts)
+
+            timings[stage] = timings.get(stage, 0) + time.monotonic() - stage_started
+            stage = None
+            _update_job(
+                job,
+                status="complete",
+                progress=1.0,
+                message=f"{len(slide_texts)} unique slides extracted.",
+                result={
+                    "url": url,
+                    "slide_texts": slide_texts,
+                    "presentation_bytes": presentation_bytes,
+                    "pdf_bytes": pdf_bytes,
+                    "timings": timings,
+                    "duration": duration,
+                },
+            )
+    except ProcessingCancelled:
+        _update_job(job, status="cancelled", message="Processing cancelled.")
+    except Exception as error:
+        logger.exception("Video processing failed while %s", stage)
+        detail = str(error) if isinstance(error, ValueError) or not HOSTED else "Try a shorter MP4 upload. Some YouTube videos are unavailable from this server."
+        _update_job(job, status="error", message=f"Failed while {stage}. {detail}")
+    finally:
+        if stage:
+            timings[stage] = timings.get(stage, 0) + time.monotonic() - stage_started
+        _update_job(job, timings=timings)
+        if semaphore_acquired:
+            JOB_SEMAPHORE.release()
+
+
+def main():
+    st.session_state.setdefault("processed_url", None)
+    st.session_state.setdefault("slide_texts", None)
+    st.session_state.setdefault("presentation_bytes", None)
+    st.session_state.setdefault("pdf_bytes", None)
+    st.session_state.setdefault("video_job", None)
+
+    st.set_page_config(page_title="SlideNotes", page_icon="📖", layout="centered")
+    st.title("SlideNotes")
+    st.write("Turn a tutorial into a PowerPoint deck and a PDF for offline study.")
+    source = st.radio("Video source", ["YouTube link", "Upload MP4"], horizontal=True)
+    upload = None
+    if source == "Upload MP4":
+        upload = st.file_uploader("Choose a recording", type=["mp4"])
+        youtube_url = "upload:" + upload.file_id if upload else ""
+    else:
+        youtube_url = st.text_input("YouTube video", placeholder="https://www.youtube.com/watch?v=…").strip()
+    st.caption(f"Up to 720p · {MAX_DOWNLOAD_BYTES // 1024**3} GB link limit · 200 MB uploads · {MAX_SLIDES} captures. Use videos you have permission to process. Temporary files are removed after processing.")
+    st.info("We keep the last stable view before changes and sample continuous motion every 10 seconds. For code or handwriting, use high sensitivity. If a link fails, try an MP4 upload.")
+
+    col_interval, col_sensitivity = st.columns(2)
+    with col_interval:
+        frame_interval = st.select_slider(
+            "Sampling interval",
+            options=[0.5, 1.0, 2.0],
+            value=0.5,
+            format_func=lambda seconds: (
+                f"{seconds:g} second" if seconds == 1 else f"{seconds:g} seconds"
+            ),
+            help="0.5-second sampling gives the closest match to the selected pre-transition capture time, at the cost of more processing.",
+        )
+    with col_sensitivity:
+        sensitivity = st.slider(
+            "Slide detection sensitivity",
+            min_value=1,
+            max_value=5,
+            value=5,
+            help="Level 4-5 is highly sensitive to single line additions, progressive bullets, and subtle text edits.",
+        )
+    pre_change_seconds = st.select_slider(
+        "Capture slide before transition",
+        options=[0.5, 1.0, 2.0],
+        value=0.5,
+        format_func=lambda seconds: (
+            f"{seconds:g} second before" if seconds == 1 else f"{seconds:g} seconds before"
+        ),
+        help="Selects the closest stable sampled frame before the detected change. Use 0.5-second sampling for the closest match to a 0.5-second offset.",
+    )
+    max_video_hours = st.select_slider(
+        "Maximum video duration",
+        options=[0.5, 1] if HOSTED else [1, 2, 4, 6, 8, 12],
+        value=1 if HOSTED else 4,
+        format_func=lambda hours: f"{hours} hour" if hours == 1 else f"{hours} hours",
+        help="Videos longer than this limit are rejected before downloading.",
+    )
+
+    with st.expander("Advanced Options (Presenter & Cropping Controls)", expanded=False):
+        opt_col1, opt_col2 = st.columns(2)
+        with opt_col1:
+            ignore_presenter = st.checkbox(
+                "Ignore presenter face / webcam motion",
+                value=True,
+                help="Masks and ignores moving presenter face/webcam so only slide text and image changes trigger transitions.",
+            )
+            presenter_location = st.selectbox(
+                "Presenter location",
+                options=[
+                    "Auto-detect (Face + Motion)",
+                    "Bottom-Right",
+                    "Top-Right",
+                    "Bottom-Left",
+                    "Top-Left",
+                    "None (No presenter on video)",
+                ],
+                index=0,
+                help="Where the presenter webcam overlay is located. Auto-detect finds it automatically.",
+            )
+            filter_faces = st.checkbox(
+                "Filter full-screen speaker shots",
+                value=True,
+                help="Skips frames that show only the presenter full-screen with no slides.",
+            )
+        with opt_col2:
+            deduplicate = st.checkbox(
+                "Deduplicate identical slides",
+                value=True,
+                help="Removes identical duplicate slides while keeping all slides with text or image changes.",
+            )
+            trim_borders = st.checkbox(
+                "Trim black letterbox borders",
+                value=True,
+                help="Automatically removes black bars around slides.",
+            )
+            enable_perspective = st.checkbox(
+                "Perspective correction (for filmed projector screens)",
+                value=False,
+                help="Enable only if the video is filmed with a physical camera pointing at a projector screen.",
+            )
+            extract_ocr = st.checkbox(
+                "Extract searchable slide text (OCR)",
+                value=False,
+                help="Adds recognized slide text to the results. OCR can take extra time.",
+            )
+
+    process_column, ppt_column, pdf_column = st.columns(
+        [1, 1, 1], vertical_alignment="bottom"
+    )
+    current_job = st.session_state["video_job"]
+    job_running = current_job is not None and current_job["status"] == "running"
+    with process_column:
+        process_video = st.button(
+            "Extract slides", type="primary",
+            disabled=not youtube_url or job_running,
+            width="stretch",
+        )
+
+    exports_match_url = (
+        bool(youtube_url)
+        and not process_video
+        and st.session_state["processed_url"] == youtube_url
+        and st.session_state["presentation_bytes"] is not None
+        and st.session_state["pdf_bytes"] is not None
+    )
+    if exports_match_url:
+        with ppt_column:
+            st.download_button(
+                "Download PowerPoint",
+                st.session_state["presentation_bytes"],
+                file_name="presentation.pptx",
+                mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                width="stretch",
+            )
+        with pdf_column:
+            st.download_button("Download PDF", st.session_state["pdf_bytes"],
+                               file_name="slides.pdf", mime="application/pdf", width="stretch",
+
+
+            )
+
+    if current_job and current_job["status"] != "running" and st.button("Clear results"):
+        for key in ("processed_url", "slide_texts", "presentation_bytes", "pdf_bytes", "video_job"):
+            st.session_state[key] = None
+        st.rerun()
+
+    if process_video and youtube_url:
+        try:
+            if upload is None:
+                _validate_youtube_url(youtube_url)
+        except ValueError as error:
+            st.error(str(error))
+            return
+        st.session_state["slide_texts"] = None
+        st.session_state["presentation_bytes"] = None
+        st.session_state["pdf_bytes"] = None
+        st.session_state["processed_url"] = None
+        job = {
+            "id": hashlib.sha256(f"{youtube_url}|{time.time()}".encode()).hexdigest()[:12],
+            "status": "running",
+            "stage": "starting",
+            "progress": None,
+            "message": "",
+            "cancel_event": threading.Event(),
+            "lock": threading.Lock(),
+            "result": None,
+            "timings": {},
+        }
+        options = {
+            "upload": upload,
+            "frame_interval": frame_interval,
+            "sensitivity": sensitivity,
+            "pre_change_seconds": pre_change_seconds,
+            "ignore_presenter": ignore_presenter,
+            "presenter_location": presenter_location,
+            "filter_faces": filter_faces,
+            "deduplicate": deduplicate,
+            "trim_borders": trim_borders,
+            "enable_perspective": enable_perspective,
+            "extract_ocr": extract_ocr,
+            "max_duration_seconds": max_video_hours * 3600,
+        }
+        worker = threading.Thread(
+            target=_process_video_job,
+            args=(youtube_url.strip(), options, job),
+            daemon=True,
+        )
+        job["thread"] = worker
+        st.session_state["video_job"] = job
+        worker.start()
+        st.rerun()
+
+    @st.fragment(run_every=1 if job_running else None)
+    def render_video_job():
+        job = st.session_state.video_job
+        with job["lock"]:
+            status, message, result, timings = (job[k] for k in ("status","message","result","timings"))
+            stage, progress = job["stage"], job["progress"]
+        if job_running and status != "running":
+            st.rerun(scope="app")
+        if status == "running":
+            st.progress(float(progress or 0), text=stage.capitalize())
+
+
+            if message:
+                st.caption(message)
+            if st.button("Cancel processing", key=f"cancel-{job['id']}"):
+                job["cancel_event"].set()
+                st.warning("Cancelling safely; the current stage may take a moment to stop.")
+        elif status == "complete":
+            if result and st.session_state["processed_url"] != result["url"]:
+                st.session_state["processed_url"] = result["url"]
+                st.session_state["slide_texts"] = result["slide_texts"]
+                st.session_state["presentation_bytes"] = result["presentation_bytes"]
+                st.session_state["pdf_bytes"] = result["pdf_bytes"]
+                st.rerun(scope="app")
+            st.success(message)
+            st.caption(
+                "Stage times: "
+                + " · ".join(
+                    f"{name}: {seconds:.1f}s"
+                    for name, seconds in timings.items()
+                )
+            )
+        elif status == "cancelled":
+            st.warning(message)
+        elif status == "error":
+            st.error(message)
+
+    if job_running or current_job is not None:
+        render_video_job()
+
+    if exports_match_url:
+        total_slides = len(st.session_state["slide_texts"])
+        st.subheader(f"Review captures ({total_slides})")
+        slides = st.session_state["slide_texts"]
+        if any(row[2] for row in slides):
+            transcript = "\n\n".join(format_timestamp(t) + "\n" + body for t, _, body in slides)
+            st.download_button("Download OCR notes", transcript, file_name="notes.txt")
+            query = st.text_input("Search slide text")
+        else:
+            query = ""
+        matches = [(i, row) for i, row in enumerate(slides, 1) if query.casefold() in row[2].casefold()]
+        if not matches:
+            st.info("No slides match your search.")
+            return
+        page = st.selectbox("Preview page", range(1, math.ceil(len(matches)/6)+1))
+        for idx, (timestamp, image_bytes, text) in matches[(page-1)*6:page*6]:
+            if not youtube_url.startswith("upload:"):
+                st.link_button("Watch from " + format_timestamp(timestamp), _validate_youtube_url(youtube_url) + f"&t={int(timestamp)}s")
+            ts_str = format_timestamp(timestamp)
+            st.markdown(f"**Slide {idx}** (Timestamp: `{ts_str}`)")
+            st.image(image_bytes, width="stretch")
+            if text:
+                with st.expander("Extracted Slide Text"):
+                    st.text(text)
+            st.write("---")
+
+
+if __name__ == "__main__":
+    main()
+
+
