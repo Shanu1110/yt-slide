@@ -25,7 +25,7 @@ class TestSlides(unittest.TestCase):
             section = app.extract_frames(str(video), str(Path(folder)/"section"), .5,
                 start_seconds=2, duration_seconds=2, cancel_event=threading.Event())
             self.assertEqual([t for t,_ in section],[2,2.5,3,3.5])
-            self.assertLess(section[0][1][260:340].mean(),254)
+            self.assertLess(section[0][1][130:170].mean(),254)
             options = dict(upload=io.BytesIO(video.read_bytes()),
                 frame_interval=.5,filter_faces=True,trim_borders=True,enable_perspective=False,
                 ignore_presenter=True,presenter_location="auto",sensitivity=5,deduplicate=True,
