@@ -35,8 +35,11 @@ class TestSlides(unittest.TestCase):
             self.assertEqual(job["status"],"complete",job["message"])
             result=job["result"]
             self.assertEqual([r[0] for r in result["slide_texts"]],[1.5,3.5,5.5])
-            self.assertEqual(len(Presentation(io.BytesIO(result["presentation_bytes"])).slides),3)
-            self.assertEqual(result["pdf_bytes"].count(b"/Type /Page\n"),3)
+            self.addCleanup(result["exports"].cleanup)
+            first,last,ppt,pdf = result["parts"][0]
+            self.assertEqual((first,last),(1,3))
+            self.assertEqual(len(Presentation(str(ppt)).slides),3)
+            self.assertEqual(pdf.read_bytes().count(b"/Type /Page\n"),3)
 
     def test_motion(self):
         frames = [(i,np.full((100,200,3),50+i*6,np.uint8)) for i in range(24)]
@@ -60,3 +63,20 @@ class TestSlides(unittest.TestCase):
             for start,end in [(0,0),(36000,0),(300,200)]:
                 with self.assertRaises(ValueError):
                     app.plan_scan(36000,start,end,.5,free)
+
+    def test_multipart_no_omissions(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root)
+            image = folder / "input.jpg"
+            cv2.imwrite(str(image),np.full((64,96,3),190,np.uint8))
+            job = dict(lock=threading.Lock(),cancel_event=threading.Event())
+            rows, parts = app.export_parts([(i,image) for i in range(213)],folder,False,job)
+            self.assertEqual([(a,b) for a,b,_,_ in parts],[(1,100),(101,200),(201,213)])
+            self.assertEqual([r[0] for r in rows],list(range(213)))
+            stamps = []
+            for first,last,ppt,pdf in parts:
+                self.assertEqual(ppt.stem,pdf.stem)
+                deck = Presentation(str(ppt))
+                stamps.extend(s.notes_slide.notes_text_frame.text.strip() for s in deck.slides)
+                self.assertEqual(pdf.read_bytes().count(b"/Type /Page\n"),last-first+1)
+            self.assertEqual(stamps,[app.format_timestamp(i) for i in range(213)])

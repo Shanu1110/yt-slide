@@ -21,7 +21,7 @@ from limits import JOB_SEMAPHORE
 
 HOSTED = os.getenv("HOSTED", "1") == "1"
 MAX_DOWNLOAD_BYTES = (2 if HOSTED else 20) * 1024**3
-MAX_SLIDES = 180 if HOSTED else 1200
+SLIDES_PER_PART = 100
 MAX_HOURS = 6 if HOSTED else 12
 RESERVE = 512 * 1024**2
 cv2.setNumThreads(2)
@@ -489,19 +489,34 @@ def format_timestamp(seconds):
     return f"{minutes:02d}:{secs}"
 
 
-def extract_text_from_slides(slides, cancel_event=None, progress_callback=None):
-    slide_texts = []
-    for index, (timestamp, slide) in enumerate(slides):
-        _check_cancelled(cancel_event)
-        rgb_image = cv2.cvtColor(slide, cv2.COLOR_BGR2RGB)
-        pil_image = Image.fromarray(rgb_image)
-        image_buffer = io.BytesIO()
-        pil_image.save(image_buffer, format="JPEG", quality=94)
-        text = pytesseract.image_to_string(pil_image).strip()
-        slide_texts.append((timestamp, image_buffer.getvalue(), text))
-        if progress_callback and (index % 10 == 0 or index == len(slides) - 1):
-            progress_callback((index + 1) / len(slides), index + 1, len(slides))
-    return slide_texts
+def export_parts(entries, folder, ocr, job):
+    """Export contiguous groups and keep only one group of JPEGs in RAM."""
+    parts, previews = [], []
+    count = len(entries)
+    for offset in range(0, count, SLIDES_PER_PART):
+        number = len(parts) + 1
+        rows = []
+        for timestamp, source in entries[offset:offset + SLIDES_PER_PART]:
+            _check_cancelled(job["cancel_event"])
+            image = folder / f"slide-{len(previews)+1:05d}.jpg"
+            shutil.copyfile(source, image)
+            notes = ""
+            if ocr:
+                with Image.open(image) as slide:
+                    notes = pytesseract.image_to_string(slide).strip()
+            previews.append((timestamp, image, notes))
+            rows.append((timestamp, image.read_bytes(), notes))
+            _update_job(job, progress=len(previews)/count,
+                        message=f"Part {number} · {len(previews):,} / {count:,} slides")
+        stem = "slides" if count <= SLIDES_PER_PART else f"slides-part-{number:03d}"
+        ppt = folder / f"{stem}.pptx"
+        pdf = folder / f"{stem}.pdf"
+        _check_cancelled(job["cancel_event"])
+        ppt.write_bytes(create_ppt(rows))
+        _check_cancelled(job["cancel_event"])
+        pdf.write_bytes(create_pdf(rows))
+        parts.append((offset + 1, len(previews), ppt, pdf))
+    return previews, parts
 
 
 def create_ppt(slide_texts):
@@ -603,6 +618,7 @@ def _process_video_job(url, options, job):
             )
 
 
+    exports = None
     semaphore_acquired = False
     try:
         while not JOB_SEMAPHORE.acquire(timeout=0.25):
@@ -715,67 +731,29 @@ def _process_video_job(url, options, job):
             if not unique_slides:
                 raise RuntimeError("No unique slides detected.")
 
-            detected = len(unique_slides)
-            coverage = ""
-            if detected > MAX_SLIDES:
-                # Spread the preview over the entire lesson, including both ends.
-                indexes = np.linspace(0, detected - 1, MAX_SLIDES, dtype=int)
-                unique_slides = FrameCollection([unique_slides.entries[i] for i in indexes])
-                coverage = (f" Selected {MAX_SLIDES} of {detected} captures across the recording. "
-                            "Use shorter time ranges to export the omitted captures.")
-            set_stage("preparing slide images")
-            slide_texts = []
-            total_slides = len(unique_slides)
-            for index, (timestamp, slide) in enumerate([] if options["extract_ocr"] else unique_slides):
-                _check_cancelled(job["cancel_event"])
-                pil_image = Image.fromarray(cv2.cvtColor(slide, cv2.COLOR_BGR2RGB))
-                image_buffer = io.BytesIO()
-                pil_image.save(image_buffer, format="JPEG", quality=94)
-                slide_texts.append((timestamp, image_buffer.getvalue(), ""))
-                if index % 10 == 0 or index == total_slides - 1:
-                    _update_job(
-                        job,
-                        progress=(index + 1) / total_slides,
-                        message=f"{index + 1:,} / {total_slides:,} slides",
-                    )
-
-            if options["extract_ocr"]:
-                set_stage("extracting slide text with OCR")
-
-                def ocr_progress(fraction, completed, total):
-                    _update_job(
-                        job,
-                        progress=fraction,
-                        message=f"{completed:,} / {total:,} slides",
-                    )
-
-                slide_texts = extract_text_from_slides(
-                    unique_slides,
-                    cancel_event=job["cancel_event"],
-                    progress_callback=ocr_progress,
-                )
-
-            set_stage("creating PowerPoint and PDF")
-            presentation_bytes = create_ppt(slide_texts)
+            set_stage("building PowerPoint and PDF parts" + (" with OCR" if options["extract_ocr"] else ""))
+            exports = tempfile.TemporaryDirectory(prefix="slidenotes-exports-")
+            slide_texts, parts = export_parts(
+                unique_slides.entries, Path(exports.name), options["extract_ocr"], job
+            )
             _check_cancelled(job["cancel_event"])
-            pdf_bytes = create_pdf(slide_texts)
-
             timings[stage] = timings.get(stage, 0) + time.monotonic() - stage_started
             stage = None
             _update_job(
                 job,
                 status="complete",
                 progress=1.0,
-                message=f"{len(slide_texts)} slides exported · sampled every {interval:g}s.{coverage}",
+                message=f"{len(slide_texts)} slides exported in {len(parts)} part(s) · sampled every {interval:g}s.",
                 result={
                     "url": url,
                     "slide_texts": slide_texts,
-                    "presentation_bytes": presentation_bytes,
-                    "pdf_bytes": pdf_bytes,
+                    "parts": parts,
+                    "exports": exports,
                     "timings": timings,
                     "duration": duration,
                 },
             )
+            exports = None  # Session now owns the temporary files.
     except ProcessingCancelled:
         _update_job(job, status="cancelled", message="Processing cancelled.")
     except Exception as error:
@@ -788,13 +766,13 @@ def _process_video_job(url, options, job):
         _update_job(job, timings=timings)
         if semaphore_acquired:
             JOB_SEMAPHORE.release()
+        if exports is not None:
+            exports.cleanup()
 
 
 def main():
     st.session_state.setdefault("processed_url", None)
     st.session_state.setdefault("slide_texts", None)
-    st.session_state.setdefault("presentation_bytes", None)
-    st.session_state.setdefault("pdf_bytes", None)
     st.session_state.setdefault("video_job", None)
 
     st.set_page_config(page_title="SlideNotes", page_icon="📖", layout="centered")
@@ -807,7 +785,7 @@ def main():
         youtube_url = "upload:" + upload.file_id if upload else ""
     else:
         youtube_url = st.text_input("YouTube video", placeholder="https://www.youtube.com/watch?v=…").strip()
-    st.caption(f"Up to 720p · {MAX_DOWNLOAD_BYTES // 1024**3} GB link limit · 300 MB uploads · up to {MAX_HOURS} hours per run · {MAX_SLIDES} captures per export. Use videos you have permission to process. Temporary files are removed after processing.")
+    st.caption(f"Up to 720p · {MAX_DOWNLOAD_BYTES // 1024**3} GB link limit · 300 MB uploads · up to {MAX_HOURS} hours per run. Use videos you have permission to process. Video working files are removed after processing. Clear results to delete temporary exports.")
     st.info("We keep the last stable view before changes and sample continuous motion every 10 seconds. For code or handwriting, use high sensitivity. If a link fails, try an MP4 upload.")
 
     col_interval, col_sensitivity = st.columns(2)
@@ -838,7 +816,7 @@ def main():
         ),
         help="Selects the closest stable sampled frame before the detected change. Use 0.5-second sampling for the closest match to a 0.5-second offset.",
     )
-    st.caption("Long recordings automatically use wider sampling intervals, up to 3 seconds. Shorter sections preserve fast changes. If there are too many captures, the export includes a selection across the whole section.")
+    st.caption("Long recordings automatically use wider sampling intervals, up to 3 seconds. Shorter sections preserve fast changes. All detected captures are saved in matching PowerPoint and PDF parts of up to 100 slides each.")
     with st.expander("Extract a time range (optional)"):
         st.caption("For longer courses, export one section at a time. YouTube downloads still need to fit the full file limit.")
         left, right = st.columns(2)
@@ -909,27 +887,30 @@ def main():
         bool(youtube_url)
         and not process_video
         and st.session_state["processed_url"] == youtube_url
-        and st.session_state["presentation_bytes"] is not None
-        and st.session_state["pdf_bytes"] is not None
+        and current_job is not None and current_job["status"] == "complete"
     )
     if exports_match_url:
-        with ppt_column:
-            st.download_button(
-                "Download PowerPoint",
-                st.session_state["presentation_bytes"],
-                file_name="presentation.pptx",
-                mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
-                width="stretch",
+        parts = current_job["result"]["parts"]
+        if len(parts) > 1:
+            choice = st.selectbox(
+                "Download a part", range(len(parts)), key=f"part-{current_job['id']}",
+                format_func=lambda i: f"Part {i+1} of {len(parts)} · Slides {parts[i][0]}–{parts[i][1]}",
             )
-        with pdf_column:
-            st.download_button("Download PDF", st.session_state["pdf_bytes"],
-                               file_name="slides.pdf", mime="application/pdf", width="stretch",
+        else:
+            choice = 0
+        _, _, ppt, pdf = parts[choice]
+        for column, label, path, mime in (
+            (ppt_column, "Download PowerPoint", ppt, "application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+            (pdf_column, "Download PDF", pdf, "application/pdf"),
+        ):
+            with path.open("rb") as stream:
+                column.download_button(label, stream, file_name=path.name, mime=mime,
+                                       width="stretch", on_click="ignore")
 
-
-            )
-
-    if current_job and current_job["status"] != "running" and st.button("Clear results"):
-        for key in ("processed_url", "slide_texts", "presentation_bytes", "pdf_bytes", "video_job"):
+    if current_job and not job_running and st.button("Clear results"):
+        if current_job.get("result"):
+            current_job["result"]["exports"].cleanup()
+        for key in ("processed_url", "slide_texts", "video_job"):
             st.session_state[key] = None
         st.rerun()
 
@@ -944,8 +925,8 @@ def main():
             st.error(str(error))
             return
         st.session_state["slide_texts"] = None
-        st.session_state["presentation_bytes"] = None
-        st.session_state["pdf_bytes"] = None
+        if current_job and current_job.get("result"):
+            current_job["result"]["exports"].cleanup()
         st.session_state["processed_url"] = None
         job = {
             "id": hashlib.sha256(f"{youtube_url}|{time.time()}".encode()).hexdigest()[:12],
@@ -1004,8 +985,6 @@ def main():
             if result and st.session_state["processed_url"] != result["url"]:
                 st.session_state["processed_url"] = result["url"]
                 st.session_state["slide_texts"] = result["slide_texts"]
-                st.session_state["presentation_bytes"] = result["presentation_bytes"]
-                st.session_state["pdf_bytes"] = result["pdf_bytes"]
                 st.rerun(scope="app")
             st.success(message)
             st.caption(
@@ -1043,7 +1022,7 @@ def main():
                 st.link_button("Watch from " + format_timestamp(timestamp), _validate_youtube_url(youtube_url) + f"&t={int(timestamp)}s")
             ts_str = format_timestamp(timestamp)
             st.markdown(f"**Slide {idx}** (Timestamp: `{ts_str}`)")
-            st.image(image_bytes, width="stretch")
+            st.image(image_bytes.read_bytes(), width="stretch")
             if text:
                 with st.expander("Extracted Slide Text"):
                     st.text(text)
