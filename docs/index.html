@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SlideNotes | Capture a tutorial</title>
+<style>
+body{margin:0;background:#f1f6f6;color:#163743;font:16px/1.5 system-ui}main{max-width:860px;margin:auto;padding:4vh 4vw}header{font-weight:800;letter-spacing:.05em;color:#086858}h1{font-size:clamp(26px,4vw,40px);letter-spacing:-.045em;margin:14px 0 4px}p{margin:6px 0 16px}section{background:white;border:1px solid #d6e4e1;padding:22px;margin:20px 0;border-radius:16px}input,button,select,a{font:inherit;border-radius:9px;padding:10px 14px;border:1px solid #a7bdbb;background:white;color:#154b49;box-sizing:border-box}input{width:100%;margin:6px 0 14px}button,a{font-weight:600;cursor:pointer;text-decoration:none;display:inline-block}button:disabled{opacity:.48;cursor:default}button.primary{background:#096b60;color:white;border-color:#096b60}nav{display:flex;gap:10px;flex-wrap:wrap;align-items:center}small{display:block;color:#49626a;margin:12px 0}#status{font-weight:600;color:#096b60}#view{width:100%;max-height:430px;object-fit:contain;background:#142c34;border-radius:8px;margin-top:14px}h2{margin:0 0 10px;font-size:22px}label{font-weight:600}#count{font-variant-numeric:tabular-nums}summary{cursor:pointer}
+</style>
+<main>
+<header>SLIDENOTES &nbsp; / &nbsp; BROWSER CAPTURE</header>
+<h1>Save slides while you watch</h1>
+<p>Use desktop Chrome or Edge. The recording stays in this tab. No audio is captured.</p>
+<section>
+<label for="link">YouTube video</label><input id="link" type="url" placeholder="Paste a YouTube video link">
+<p>Open the video and pause at the start. Choose 720p or higher. Return here, share only the YouTube tab, then play it full screen. Keep this page open until the lesson ends.</p>
+<nav><a id="watch" target="_blank" rel="noopener noreferrer">1. Open video ↗</a><button id="start" class="primary">2. Share YouTube tab</button><button id="stop" disabled>Finish</button></nav>
+<small>Only capture material you have permission to use. Everything visible on the shared tab, including ads and controls, can appear in the slides. The minimum shared frame is 640 × 360. Player quality also matters.</small>
+<div id="status" role="status">Waiting for a video</div>
+<video id="view" muted playsinline hidden></video>
+<details><summary>Use a video file already on this device</summary><input id="file" type="file" accept="video/mp4,video/webm"><small>This option scans the file in your browser without uploading it.</small></details>
+</section>
+<section><h2 id="count">0 captures</h2>
+<nav><select aria-label="Download part" id="part" disabled></select><button id="pdf" disabled>Save PDF</button><button id="ppt" disabled>Save PowerPoint</button></nav>
+<small>Each part includes up to 100 slides. Save everything you need before closing or reloading this tab.</small>
+</section></main>
+<script src="pdf.js"></script><script src="ppt.js"></script><script src="capture.js"></script></html>
