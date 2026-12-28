@@ -20,9 +20,33 @@ from urllib.parse import parse_qs
 from limits import JOB_SEMAPHORE
 
 HOSTED = os.getenv("HOSTED", "1") == "1"
-MAX_DOWNLOAD_BYTES = (1 if HOSTED else 20) * 1024**3
+MAX_DOWNLOAD_BYTES = (2 if HOSTED else 20) * 1024**3
 MAX_SLIDES = 180 if HOSTED else 1200
+MAX_HOURS = 6 if HOSTED else 12
+RESERVE = 512 * 1024**2
 cv2.setNumThreads(2)
+
+
+def plan_scan(total, start, end, requested_interval, free_bytes):
+    """Keep a bounded working set and preserve the requested detail when possible."""
+    if not math.isfinite(total) or not 0 <= start < total:
+        raise ValueError("The start must be before the end of the recording.")
+    stop = min(end or total, total)
+    duration = stop - start
+    if duration <= 0:
+        raise ValueError("Choose an end time after the start time.")
+    budget = min(7200 if HOSTED else 86400, (free_bytes - RESERVE) // (256 * 1024))
+    if budget < 1:
+        raise ValueError("Temporary storage is full. Try again later.")
+    maximum = min(MAX_HOURS * 3600, budget * 3)
+    if duration > maximum:
+        raise ValueError(
+            f"This recording is {format_timestamp(total)} long. "
+            f"Use the time range to process up to {maximum // 60} minutes per run "
+            "with the available storage."
+        )
+    interval = max(requested_interval, math.ceil(2 * duration / budget) / 2)
+    return duration, interval
 
 
 class ProcessingCancelled(Exception):
@@ -126,11 +150,14 @@ def load_face_cascade():
 
 FACE_CASCADE = load_face_cascade()
 
-def download_video(url, progress_callback, cancel_event, max_duration_seconds, directory):
+def download_video(url, progress_callback, cancel_event, directory):
+    byte_limit = min(MAX_DOWNLOAD_BYTES, shutil.disk_usage(directory).free - RESERVE)
+    if byte_limit <= 0:
+        raise ValueError("Temporary storage is full. Try again later.")
     def progress(data):
         _check_cancelled(cancel_event)
         size = data.get("downloaded_bytes") or 0
-        if size > MAX_DOWNLOAD_BYTES:
+        if size > byte_limit:
             raise ValueError("Video exceeds the download limit.")
         total = data.get("total_bytes") or data.get("total_bytes_estimate")
         progress_callback(dict(status="downloading", downloaded=size, total=total,
@@ -141,23 +168,23 @@ def download_video(url, progress_callback, cancel_event, max_duration_seconds, d
     opts = {
         "format": "bestvideo[ext=mp4][height<=720]/best[ext=mp4][height<=720]",
         "outtmpl": str(target), "noplaylist": True, "quiet": True,
-        "max_filesize": MAX_DOWNLOAD_BYTES, "socket_timeout": 20, "retries": 2,
+        "max_filesize": byte_limit, "socket_timeout": 20, "retries": 2,
         "progress_hooks": [progress], "cachedir": False,
     }
     with youtube_dl.YoutubeDL(opts) as downloader:
         info = downloader.extract_info(_validate_youtube_url(url), download=False)
         duration = info.get("duration")
-        if info.get("is_live") or not duration or duration > max_duration_seconds:
-            raise ValueError("Choose a completed recording within the duration limit.")
+        if info.get("is_live") or not duration or not math.isfinite(duration) or duration <= 0:
+            raise ValueError("Choose a completed recording with a known duration.")
         _check_cancelled(cancel_event)
         downloader.process_ie_result(info, download=True)
-    if not target.exists() or target.stat().st_size > MAX_DOWNLOAD_BYTES:
+    if not target.exists() or target.stat().st_size > byte_limit:
         raise ValueError("No recording within the download limit was available.")
     return str(target), duration
 
 
 def extract_frames(
-    video_path, output_dir, frame_interval_seconds, progress_callback=None, cancel_event=None, duration_seconds=None):
+    video_path, output_dir, frame_interval_seconds, progress_callback=None, cancel_event=None, duration_seconds=None, start_seconds=0):
 
 
     if not FFMPEG_PATH:
@@ -171,6 +198,7 @@ def extract_frames(
         "-loglevel",
         "error",
         "-protocol_whitelist", "file", "-f", "mov", "-threads", "2",
+        "-ss", str(start_seconds),
         "-i",
         video_path,
         "-t", str(duration_seconds or 43200),
@@ -233,7 +261,7 @@ def extract_frames(
             process.stdout.close()
 
     entries = [
-        (i * frame_interval_seconds, path)
+        (start_seconds + i * frame_interval_seconds, path)
         for i, path in enumerate(sorted(Path(output_dir).glob("thumbnail_*.jpg")))
     ]
     return FrameCollection(entries)
@@ -412,8 +440,6 @@ def detect_slide_changes(
             seen.add(fingerprint)
             if previous_capture is not None and are_slides_duplicate(previous_capture, frame, presenter_mask, .0015):
                 return
-        if len(selected) >= MAX_SLIDES:
-            raise ValueError("Too many captures. Lower sensitivity or use a shorter recording.")
         previous_capture = frame
         selected.append(index)
 
@@ -600,29 +626,19 @@ def _process_video_job(url, options, job):
                     "-show_entries", "format=duration", "-of", "csv=p=0", video_path
                 ], capture_output=True, timeout=20, check=True)
                 duration = float(probe.stdout)
-                if not 0 < duration <= options["max_duration_seconds"]:
-                    raise ValueError("Choose an MP4 within the duration limit.")
             else:
                 set_stage("downloading video (up to 720p)")
                 video_path, duration = download_video(
-                    url, download_progress, job["cancel_event"], options["max_duration_seconds"], temp_dir
+                    url, download_progress, job["cancel_event"], temp_dir
                 )
 
-            set_stage("extracting sampled frames")
-            thumbnail_dir = os.path.join(temp_dir, "thumbnails")
-            estimated_frame_count = (
-                int(duration / options["frame_interval"]) + 1 if duration else 0
+            start = options.get("start_seconds", 0)
+            duration, interval = plan_scan(
+                duration, start, options.get("end_seconds", 0),
+                options["frame_interval"], shutil.disk_usage(temp_dir).free,
             )
-            estimated_temporary_bytes = estimated_frame_count * 256 * 1024
-            free_space = shutil.disk_usage(temp_dir).free
-            if (
-                estimated_frame_count
-                and free_space < estimated_temporary_bytes + 512 * 1024**2
-            ):
-                raise OSError(
-                    "Not enough temporary disk space for the sampled frames. "
-                    "Increase the sampling interval or free disk space."
-                )
+            set_stage(f"scanning {format_timestamp(duration)} at {interval:g}s intervals")
+            thumbnail_dir = os.path.join(temp_dir, "thumbnails")
 
             def extraction_progress(fraction):
                 _update_job(
@@ -634,7 +650,8 @@ def _process_video_job(url, options, job):
             frames = extract_frames(
                 video_path,
                 thumbnail_dir,
-                options["frame_interval"],
+                interval,
+                start_seconds=start,
                 progress_callback=extraction_progress,
                 cancel_event=job["cancel_event"],
                 duration_seconds=duration,
@@ -698,6 +715,14 @@ def _process_video_job(url, options, job):
             if not unique_slides:
                 raise RuntimeError("No unique slides detected.")
 
+            detected = len(unique_slides)
+            coverage = ""
+            if detected > MAX_SLIDES:
+                # Spread the preview over the entire lesson, including both ends.
+                indexes = np.linspace(0, detected - 1, MAX_SLIDES, dtype=int)
+                unique_slides = FrameCollection([unique_slides.entries[i] for i in indexes])
+                coverage = (f" Selected {MAX_SLIDES} of {detected} captures across the recording. "
+                            "Use shorter time ranges to export the omitted captures.")
             set_stage("preparing slide images")
             slide_texts = []
             total_slides = len(unique_slides)
@@ -741,7 +766,7 @@ def _process_video_job(url, options, job):
                 job,
                 status="complete",
                 progress=1.0,
-                message=f"{len(slide_texts)} unique slides extracted.",
+                message=f"{len(slide_texts)} slides exported · sampled every {interval:g}s.{coverage}",
                 result={
                     "url": url,
                     "slide_texts": slide_texts,
@@ -782,13 +807,13 @@ def main():
         youtube_url = "upload:" + upload.file_id if upload else ""
     else:
         youtube_url = st.text_input("YouTube video", placeholder="https://www.youtube.com/watch?v=…").strip()
-    st.caption(f"Up to 720p · {MAX_DOWNLOAD_BYTES // 1024**3} GB link limit · 200 MB uploads · {MAX_SLIDES} captures. Use videos you have permission to process. Temporary files are removed after processing.")
+    st.caption(f"Up to 720p · {MAX_DOWNLOAD_BYTES // 1024**3} GB link limit · 300 MB uploads · up to {MAX_HOURS} hours per run · {MAX_SLIDES} captures per export. Use videos you have permission to process. Temporary files are removed after processing.")
     st.info("We keep the last stable view before changes and sample continuous motion every 10 seconds. For code or handwriting, use high sensitivity. If a link fails, try an MP4 upload.")
 
     col_interval, col_sensitivity = st.columns(2)
     with col_interval:
         frame_interval = st.select_slider(
-            "Sampling interval",
+            "Preferred sampling interval",
             options=[0.5, 1.0, 2.0],
             value=0.5,
             format_func=lambda seconds: (
@@ -813,13 +838,12 @@ def main():
         ),
         help="Selects the closest stable sampled frame before the detected change. Use 0.5-second sampling for the closest match to a 0.5-second offset.",
     )
-    max_video_hours = st.select_slider(
-        "Maximum video duration",
-        options=[0.5, 1] if HOSTED else [1, 2, 4, 6, 8, 12],
-        value=1 if HOSTED else 4,
-        format_func=lambda hours: f"{hours} hour" if hours == 1 else f"{hours} hours",
-        help="Videos longer than this limit are rejected before downloading.",
-    )
+    st.caption("Long recordings automatically use wider sampling intervals, up to 3 seconds. Shorter sections preserve fast changes. If there are too many captures, the export includes a selection across the whole section.")
+    with st.expander("Extract a time range (optional)"):
+        st.caption("For longer courses, export one section at a time. YouTube downloads still need to fit the full file limit.")
+        left, right = st.columns(2)
+        start_minutes = left.number_input("Start minute", min_value=0, value=0)
+        end_minutes = right.number_input("End minute (0 for end of video)", min_value=0, value=0)
 
     with st.expander("Advanced Options (Presenter & Cropping Controls)", expanded=False):
         opt_col1, opt_col2 = st.columns(2)
@@ -910,6 +934,9 @@ def main():
         st.rerun()
 
     if process_video and youtube_url:
+        if end_minutes and (end_minutes <= start_minutes or end_minutes - start_minutes > MAX_HOURS * 60):
+            st.error(f"Choose a positive time range of at most {MAX_HOURS * 60} minutes.")
+            return
         try:
             if upload is None:
                 _validate_youtube_url(youtube_url)
@@ -943,7 +970,8 @@ def main():
             "trim_borders": trim_borders,
             "enable_perspective": enable_perspective,
             "extract_ocr": extract_ocr,
-            "max_duration_seconds": max_video_hours * 3600,
+            "start_seconds": start_minutes * 60,
+            "end_seconds": end_minutes * 60,
         }
         worker = threading.Thread(
             target=_process_video_job,

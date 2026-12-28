@@ -11,13 +11,15 @@ python -m pip install -r requirements.txt
 python -m streamlit run app.py
 ~~~
 
-Run tests with `python -m unittest test_app`. The default profile limits recordings to one hour, 180 captures, 200 MB per MP4 upload and 1 GB per YouTube download. Set HOSTED=0 only on a personal machine for higher limits.
+Run tests with `python -m unittest test_app`. The default profile limits recordings to six hours per run, 180 captures per export, 300 MB per MP4 upload and 2 GB per YouTube download. Set HOSTED=0 only on a personal machine for higher limits.
 
 ## Deploy on Streamlit Community Cloud
 
 Choose this GitHub repository, branch main, entry file app.py and Python 3.12. packages.txt supplies system dependencies. No API keys are required. The app processes one job at a time per process. Large files, OCR and concurrent sessions can exceed free hosting resources.
 
 ## Capture settings
+
+Sampling adjusts to the duration and available temporary disk, up to three seconds per sample. Longer recordings can be processed in sections with original timestamps. The full source must fit the input limits. Exports above the capture limit are sampled evenly across detected captures. Use smaller sections for complete coverage.
 
 Start at half-second sampling and a half-second lead. A pause of two samples generally produces a capture. Continuous changes get checkpoints every ten seconds. Lower sensitivity for cursor movement or camera noise. A fixed webcam corner mask ignores changes there and can hide important edits from detection. It does not erase the speaker from the screenshot. Quick flashes and obscured content may be missed.
 

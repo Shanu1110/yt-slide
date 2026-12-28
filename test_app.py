@@ -22,7 +22,11 @@ class TestSlides(unittest.TestCase):
                     cv2.putText(frame,"Added bullet",(60,160),0,1,(0,0,0),2)
                 writer.write(frame)
             writer.release()
-            options = dict(upload=io.BytesIO(video.read_bytes()),max_duration_seconds=3600,
+            section = app.extract_frames(str(video), str(Path(folder)/"section"), .5,
+                start_seconds=2, duration_seconds=2, cancel_event=threading.Event())
+            self.assertEqual([t for t,_ in section],[2,2.5,3,3.5])
+            self.assertLess(section[0][1][260:340].mean(),254)
+            options = dict(upload=io.BytesIO(video.read_bytes()),
                 frame_interval=.5,filter_faces=True,trim_borders=True,enable_perspective=False,
                 ignore_presenter=True,presenter_location="auto",sensitivity=5,deduplicate=True,
                 pre_change_seconds=.5,extract_ocr=False)
@@ -44,3 +48,15 @@ class TestSlides(unittest.TestCase):
             frame[65:,150:] = i*30
         mask=app.build_presenter_mask(frames,"Bottom-Right")
         self.assertEqual(len(app.detect_slide_changes(frames,presenter_mask=mask)),1)
+
+    def test_adaptive_length(self):
+        from unittest.mock import patch
+        with patch.object(app,"HOSTED",True), patch.object(app,"MAX_HOURS",6):
+            free = 4 * 1024**3
+            for hours in (1,2,4,6):
+                self.assertEqual(app.plan_scan(hours*3600,0,0,.5,free),(hours*3600,hours/2))
+            self.assertEqual(app.plan_scan(36000,21600,28800,.5,free),(7200,1))
+            self.assertEqual(app.plan_scan(3600,0,0,.5,app.RESERVE+3600*256*1024),(3600,1))
+            for start,end in [(0,0),(36000,0),(300,200)]:
+                with self.assertRaises(ValueError):
+                    app.plan_scan(36000,start,end,.5,free)
