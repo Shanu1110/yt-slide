@@ -1,12 +1,7 @@
 FROM python:3.13-slim-bookworm
-ENV PYTHONUNBUFFERED=1 OMP_THREAD_LIMIT=1 OPENBLAS_NUM_THREADS=1
-RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg tesseract-ocr-eng tesseract-ocr && rm -rf /var/lib/apt/lists/*
+RUN pip install --no-cache-dir "starlette>=1.0,<2" "uvicorn>=0.35,<1"
 WORKDIR /app
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt && node --version
-RUN useradd -m slides
-COPY app.py limits.py ./
-COPY .streamlit/config.toml .streamlit/config.toml
-USER slides
+COPY relay.py job_settings.py ./
+USER 10001
 EXPOSE 10000
-CMD ["sh","-c","exec streamlit run app.py --server.address=0.0.0.0 --server.port=${PORT:-10000} --server.headless=true --browser.gatherUsageStats=false"]
+CMD ["sh","-c","exec uvicorn relay:app --host 0.0.0.0 --port ${PORT:-10000} --no-access-log"]
