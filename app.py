@@ -171,8 +171,9 @@ def download_video(url, progress_callback, cancel_event, directory):
         "max_filesize": byte_limit, "retries": 2,
         "progress_hooks": [progress], "cachedir": False,
         "js_runtimes": {"node": {}, "deno": {}},
-        "check_formats": True,
+        "check_formats": "selected",
         "skip_unavailable_fragments": False,
+        "fragment_retries": 1,
         "socket_timeout": 20,
     }
     with youtube_dl.YoutubeDL(opts) as downloader:
@@ -760,19 +761,19 @@ def _process_video_job(url, options, job):
             exports = None  # Session now owns the temporary files.
     except ProcessingCancelled:
         _update_job(job, status="cancelled", message="Processing cancelled.")
-    except youtube_dl.utils.DownloadError as error:
+    except (youtube_dl.utils.DownloadError, youtube_dl.utils.ExtractorError) as error:
         reason = str(error).lower()
         if "bot" in reason or "sign in" in reason:
             detail = "YouTube requires sign-in from this server."
         elif "403" in reason:
             detail = "YouTube denied access to the video stream (403)."
         elif "format" in reason:
-            detail = "No playable MP4 stream is available from this server."
+            detail = "YouTube did not provide a playable stream to the cloud server."
         elif "429" in reason:
             detail = "YouTube is limiting requests. Please try again later."
         else:
             detail = "YouTube could not deliver this video to the server."
-        _update_job(job, status="error", message=detail + " Upload an authorized MP4 copy instead. The video length is not the cause.")
+        _update_job(job, status="error", message=detail + " Upload an authorized MP4 copy instead. You can also run SlideNotes locally.")
     except Exception as error:
         logger.exception("Video processing failed while %s", stage)
         detail = str(error) if isinstance(error, ValueError) or not HOSTED else "Try a shorter MP4 upload. Some YouTube videos are unavailable from this server."
@@ -802,6 +803,8 @@ def main():
         youtube_url = "upload:" + upload.file_id if upload else ""
     else:
         youtube_url = st.text_input("YouTube video", placeholder="https://www.youtube.com/watch?v=…").strip()
+    if source == "YouTube link":
+        st.caption("If YouTube blocks cloud access, try [SlideNotes on your computer](https://github.com/Shanu1110/yt-slide#run-locally) or upload an MP4.")
     st.caption(f"Up to 720p · {MAX_DOWNLOAD_BYTES // 1024**3} GB link limit · 300 MB uploads · up to {MAX_HOURS} hours per run. Use videos you have permission to process. Video working files are removed after processing. Clear results to delete temporary exports.")
     st.info("We keep the last stable view before changes and sample continuous motion every 10 seconds. For code or handwriting, use high sensitivity. If a link fails, try an MP4 upload.")
 
