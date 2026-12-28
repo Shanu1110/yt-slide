@@ -484,6 +484,66 @@ def detect_slide_changes(
     return [frames[i] for i in selected]
 
 
+def completed_slides(frames, presenter_mask=None, cancel_event=None):
+    """Keep the final state before substantial replacement of existing ink."""
+    if len(frames) < 2:
+        return frames
+
+    def detail(index):
+        _check_cancelled(cancel_event)
+        gray = cv2.cvtColor(frames[index][1], cv2.COLOR_BGR2GRAY)
+        gray = cv2.resize(gray, (640, 360))
+        mask = cv2.absdiff(gray, cv2.GaussianBlur(gray, (13, 13), 3)) > 40
+        mask[:12] = mask[-12:] = False
+        mask[:, :12] = mask[:, -12:] = False
+        if presenter_mask is not None:
+            mask[presenter_mask > 0] = False
+        return mask
+
+    # Ignore recurring borders, branding and headers shared by different pages.
+    common = np.zeros((360, 640), dtype=bool)
+    if len(frames) >= 6:
+        sample = np.linspace(0, len(frames)-1, min(30, len(frames)), dtype=int)
+        common = np.mean([detail(i) for i in sample], axis=0) > .65
+
+    def changes(a, b):
+        overlap = np.count_nonzero(a & b)
+        return (1 - overlap / max(1, np.count_nonzero(a)),
+                1 - overlap / max(1, np.count_nonzero(b)))
+
+    chosen, fingerprints = [], []
+    def keep(index, mask):
+        # Retain the original position on revisits to an identical page.
+        packed = np.packbits(mask)
+        ink = np.count_nonzero(mask)
+        for old, old_ink in fingerprints:
+            if min(ink,old_ink) < .93 * max(ink,old_ink):
+                continue
+            different = cv2.norm(old, packed, cv2.NORM_HAMMING)
+            overlap = (ink + old_ink - different) / 2
+            if overlap > .93 * max(ink, old_ink):
+                return
+        chosen.append(frames.entries[index])
+        fingerprints.append((packed, ink))
+
+    prev = detail(0) & ~common
+    start = 0
+    for i in range(1, len(frames)):
+        current = detail(i) & ~common
+        loss, gain = changes(prev, current)
+        if loss > .50 and gain > .18 and prev.sum() > 100 and current.sum() > 100:
+            keep(i-1, prev)
+            start = i
+        prev = current
+    # A single dark outro after an otherwise bright lecture is usually a logo.
+    final = frames[-1][1]
+    dark_outro = (len(frames) > 10 and start == len(frames)-1 and
+                  np.mean(final) < 18 and np.mean(frames[-2][1]) > 160)
+    if not dark_outro or not chosen:
+        keep(len(frames)-1, prev)
+    return FrameCollection(chosen)
+
+
 def format_timestamp(seconds):
     hours = int(seconds // 3600)
     minutes = int((seconds % 3600) // 60)
@@ -498,14 +558,15 @@ def format_timestamp(seconds):
     return f"{minutes:02d}:{secs}"
 
 
-def export_parts(entries, folder, ocr, job):
+def export_parts(entries, folder, ocr, job, single=False):
     """Export contiguous groups and keep only one group of JPEGs in RAM."""
     parts, previews = [], []
     count = len(entries)
-    for offset in range(0, count, SLIDES_PER_PART):
+    size = max(1, count) if single else SLIDES_PER_PART
+    for offset in range(0, count, size):
         number = len(parts) + 1
         rows = []
-        for timestamp, source in entries[offset:offset + SLIDES_PER_PART]:
+        for timestamp, source in entries[offset:offset + size]:
             _check_cancelled(job["cancel_event"])
             image = folder / f"slide-{len(previews)+1:05d}.jpg"
             shutil.copyfile(source, image)
@@ -517,7 +578,7 @@ def export_parts(entries, folder, ocr, job):
             rows.append((timestamp, image.read_bytes(), notes))
             _update_job(job, progress=len(previews)/count,
                         message=f"Part {number} · {len(previews):,} / {count:,} slides")
-        stem = "slides" if count <= SLIDES_PER_PART else f"slides-part-{number:03d}"
+        stem = "slides" if count <= size else f"slides-part-{number:03d}"
         ppt = folder / f"{stem}.pptx"
         pdf = folder / f"{stem}.pdf"
         _check_cancelled(job["cancel_event"])
@@ -745,18 +806,22 @@ def _process_video_job(url, options, job):
             unique_slides = detect_slide_changes(
                 slide_candidates,
                 sensitivity=options["sensitivity"],
-                deduplicate=options["deduplicate"],
+                deduplicate=True,
                 presenter_mask=presenter_mask,
                 cancel_event=job["cancel_event"],
                 pre_change_seconds=options["pre_change_seconds"],
             )
+            if options["deduplicate"]:
+                set_stage("selecting completed slides")
+                unique_slides = completed_slides(unique_slides, presenter_mask, job["cancel_event"])
             if not unique_slides:
                 raise RuntimeError("No unique slides detected.")
 
-            set_stage("building PowerPoint and PDF parts" + (" with OCR" if options["extract_ocr"] else ""))
+            set_stage("building PowerPoint and PDF" + (" with OCR" if options["extract_ocr"] else ""))
             exports = tempfile.TemporaryDirectory(prefix="slidenotes-exports-")
             slide_texts, parts = export_parts(
-                unique_slides.entries, Path(exports.name), options["extract_ocr"], job
+                unique_slides.entries, Path(exports.name), options["extract_ocr"], job,
+                single=options["deduplicate"]
             )
             _check_cancelled(job["cancel_event"])
             timings[stage] = timings.get(stage, 0) + time.monotonic() - stage_started
@@ -765,7 +830,7 @@ def _process_video_job(url, options, job):
                 job,
                 status="complete",
                 progress=1.0,
-                message=f"{source_size}{len(slide_texts)} slides exported in {len(parts)} part(s) · sampled every {interval:g}s.",
+                message=f"{source_size}{len(slide_texts)} slides exported · sampled every {interval:g}s.",
                 result={
                     "url": url,
                     "slide_texts": slide_texts,
@@ -829,7 +894,11 @@ def main():
     if source == "YouTube link":
         st.caption("Use a public tutorial with a 720p stream. Each export uses native video frames.")
     st.caption(f"Up to 720p · {MAX_DOWNLOAD_BYTES // 1024**3} GB link limit · 300 MB uploads · up to {MAX_HOURS} hours per run. Use videos you have permission to process. Video working files are removed after processing. Clear results to delete temporary exports.")
-    st.info("We keep the last stable view before changes and sample continuous motion every 10 seconds. For code or handwriting, use high sensitivity.")
+    deduplicate = st.radio("What should we keep?", ["Unique slides", "Every step"], horizontal=True) == "Unique slides"
+    if deduplicate:
+        st.info("Keep the completed view of each slide in one PDF and one PowerPoint. Choose Every step for intermediate handwriting and animations.")
+    else:
+        st.info("Include intermediate steps and sample continuous motion every 10 seconds. Files split every 100 captures.")
 
     col_interval, col_sensitivity = st.columns(2)
     with col_interval:
@@ -859,7 +928,7 @@ def main():
         ),
         help="Selects the closest stable sampled frame before the detected change. Use 0.5-second sampling for the closest match to a 0.5-second offset.",
     )
-    st.caption("Long recordings automatically use wider sampling intervals, up to 3 seconds. Shorter sections preserve fast changes. All detected captures are saved in matching PowerPoint and PDF parts of up to 100 slides each.")
+    st.caption("Long recordings automatically use wider sampling intervals, up to 3 seconds. Shorter sections preserve fast changes.")
     with st.expander("Extract a time range (optional)"):
         st.caption("For longer courses, export one section at a time. YouTube downloads still need to fit the full file limit.")
         left, right = st.columns(2)
@@ -893,11 +962,6 @@ def main():
                 help="Skips frames that show only the presenter full-screen with no slides.",
             )
         with opt_col2:
-            deduplicate = st.checkbox(
-                "Deduplicate identical slides",
-                value=True,
-                help="Removes identical duplicate slides while keeping all slides with text or image changes.",
-            )
             trim_borders = st.checkbox(
                 "Trim black letterbox borders",
                 value=True,

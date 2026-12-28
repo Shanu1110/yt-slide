@@ -58,5 +58,6 @@ def show_downloads(job):
         pdf,ppt=job["files"][index:index+2]
         left,right=st.columns(2)
         prefix=BASE+"/files/"+job["remote_id"]+"/"
-        left.link_button(f"PowerPoint · Part {index//2+1}",prefix+ppt,width="stretch")
-        right.link_button(f"PDF · Part {index//2+1}",prefix+pdf,width="stretch")
+        suffix = f" · Part {index//2+1}" if len(job["files"]) > 2 else ""
+        left.link_button("Download PowerPoint" + suffix,prefix+ppt,width="stretch")
+        right.link_button("Download PDF" + suffix,prefix+pdf,width="stretch")

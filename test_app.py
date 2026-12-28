@@ -28,7 +28,7 @@ class TestSlides(unittest.TestCase):
             self.assertLess(section[0][1][130:170].mean(),254)
             options = dict(upload=io.BytesIO(video.read_bytes()),
                 frame_interval=.5,filter_faces=True,trim_borders=True,enable_perspective=False,
-                ignore_presenter=True,presenter_location="auto",sensitivity=5,deduplicate=True,
+                ignore_presenter=True,presenter_location="auto",sensitivity=5,deduplicate=False,
                 pre_change_seconds=.5,extract_ocr=False)
             job = dict(lock=threading.Lock(),cancel_event=threading.Event())
             app._process_video_job("upload:test",options,job)
@@ -80,3 +80,21 @@ class TestSlides(unittest.TestCase):
                 stamps.extend(s.notes_slide.notes_text_frame.text.strip() for s in deck.slides)
                 self.assertEqual(pdf.read_bytes().count(b"/Type /Page\n"),last-first+1)
             self.assertEqual(stamps,[app.format_timestamp(i) for i in range(213)])
+
+    def test_completed_slides(self):
+        with tempfile.TemporaryDirectory() as root:
+            entries=[]
+            for i in range(4):
+                img=np.full((360,640,3),255,np.uint8)
+                cv2.putText(img,"Lesson one" if i<2 else "Summary",(50,80 if i<2 else 170),0,2,(0,0,0),3)
+                if i%2:
+                    cv2.putText(img,"Worked answer",(60,270),0,1,(0,0,0),2)
+                path=Path(root)/f"{i}.jpg"
+                cv2.imwrite(str(path),img)
+                entries.append((i,path))
+            result=app.completed_slides(app.FrameCollection(entries))
+            self.assertEqual(result.entries, [entries[1],entries[3]])
+            job=dict(lock=threading.Lock(),cancel_event=threading.Event())
+            _,pairs=app.export_parts(entries*26,Path(root),False,job,single=True)
+            self.assertEqual(len(pairs),1)
+            self.assertEqual(len(Presentation(str(pairs[0][2])).slides),104)

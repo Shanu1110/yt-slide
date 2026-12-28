@@ -8,7 +8,7 @@
 - The Render service runs a single queue process with temporary storage. It accepts up to four active jobs and eight submissions per rolling hour. Links work for anyone who has the URL and expire after one hour or a service restart. Do not use private or confidential material.
 - An owner-operated computer claims jobs via outgoing HTTPS, validates the ID and options again, and fetches a public native 720p stream. No visitor credentials or session cookies are required. The video never goes through the relay. Only the exported files and processing status are sent back.
 - The processor runs one job at a time. The computer must be awake and online. Requests may fail if YouTube restricts the stream or if the video lacks a supported 720p format. Some tutorials have no usable public track.
-- Jobs are limited to 2 GB per link and six hours per section. Uploaded MP4s have a 300 MB limit. Each numbered pair contains up to 100 captures in order. Each export file must fit within the queue's 128 MB per-file transfer limit. Free-tier compute hours, disk space, and outbound transfer quotas still apply. Monitor them in the hosting dashboard.
+- Jobs are limited to 2 GB per link and six hours per section. Uploaded MP4s have a 300 MB limit. Unique slides keeps the final state of each detected page in one PDF and one PowerPoint. Every step preserves intermediate captures in numbered pairs of up to 100. Each export file must fit within the queue's 128 MB per-file transfer limit. Free-tier compute hours, disk space, and outbound transfer quotas still apply. Monitor them in the hosting dashboard.
 
 ## Owner controls on Windows
 
