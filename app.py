@@ -172,6 +172,7 @@ def download_video(url, progress_callback, cancel_event, directory):
         "progress_hooks": [progress], "cachedir": False,
         "js_runtimes": {"node": {}, "deno": {}},
         "check_formats": "selected",
+        "noprogress": True,
         "skip_unavailable_fragments": False,
         "fragment_retries": 1,
         "socket_timeout": 20,
@@ -802,7 +803,10 @@ def main():
         upload = st.file_uploader("Choose a recording", type=["mp4"])
         youtube_url = "upload:" + upload.file_id if upload else ""
     else:
-        youtube_url = st.text_input("YouTube video", placeholder="https://www.youtube.com/watch?v=…").strip()
+        default_url = st.query_params.get("video", "")
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{11}", default_url):
+            default_url = ""
+        youtube_url = st.text_input("YouTube video", value=f"https://youtu.be/{default_url}" if default_url else "", placeholder="https://www.youtube.com/watch?v=…").strip()
     if source == "YouTube link":
         st.caption("If YouTube blocks cloud access, try [SlideNotes on your computer](https://github.com/Shanu1110/yt-slide#run-locally) or upload an MP4.")
     st.caption(f"Up to 720p · {MAX_DOWNLOAD_BYTES // 1024**3} GB link limit · 300 MB uploads · up to {MAX_HOURS} hours per run. Use videos you have permission to process. Video working files are removed after processing. Clear results to delete temporary exports.")
@@ -951,6 +955,7 @@ def main():
         job = {
             "id": hashlib.sha256(f"{youtube_url}|{time.time()}".encode()).hexdigest()[:12],
             "status": "running",
+            "local_link": None if upload else "http://localhost:8501/?video=" + _validate_youtube_url(youtube_url).split("=")[-1],
             "stage": "starting",
             "progress": None,
             "message": "",
@@ -1018,6 +1023,10 @@ def main():
             st.warning(message)
         elif status == "error":
             st.error(message)
+            if job.get("local_link") and "YouTube" in message:
+                st.markdown("**Use the same link on your computer**")
+                st.caption("If you have the local app running on port 8501, open the link below. Otherwise use Upload MP4 or follow the local setup instructions.")
+                st.link_button("Open in local SlideNotes", job["local_link"])
 
     if job_running or current_job is not None:
         render_video_job()
