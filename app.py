@@ -150,6 +150,44 @@ def load_face_cascade():
 
 FACE_CASCADE = load_face_cascade()
 
+def preview_frames(downloader, board, directory, start, stop, cancel, progress):
+    """Read public YouTube scrubber sheets when video streams are unavailable."""
+    cols, rows = int(board["columns"]), int(board["rows"])
+    width, height = int(board["width"]), int(board["height"])
+    step = 1 / board["fps"]
+    sheets = board["fragments"]
+    entries = []
+    for index, sheet in enumerate(sheets):
+        _check_cancelled(cancel)
+        first = index * cols * rows
+        if first * step >= stop:
+            break
+        if (first + cols * rows) * step <= start:
+            continue
+        progress(index / len(sheets))
+        parsed = urlparse(sheet["url"])
+        if parsed.scheme != "https" or not (parsed.hostname or "").endswith(".ytimg.com"):
+            raise ValueError("Unsupported preview image source.")
+        with downloader.urlopen(sheet["url"]) as response:
+            payload = response.read(8 * 1024**2)
+        with Image.open(io.BytesIO(payload)) as page:
+            if page.width * page.height > 16000000:
+                raise ValueError("Preview sheet is too large.")
+            for cell in range(rows * cols):
+                stamp = (first + cell) * step
+                if stamp < start or stamp >= stop - 1e-6:
+                    continue
+                x, y = cell % cols * width, cell // cols * height
+                if x + width > page.width or y + height > page.height:
+                    raise ValueError("YouTube returned an incomplete preview sheet.")
+                path = Path(directory) / f"preview-{first+cell}.png"
+                page.crop((x,y,x+width,y+height)).save(path)
+                entries.append((round(stamp, 2), path))
+    if not entries:
+        raise ValueError("No preview frames were available for this time range.")
+    return FrameCollection(entries)
+
+
 def download_video(url, progress_callback, cancel_event, directory):
     byte_limit = min(MAX_DOWNLOAD_BYTES, shutil.disk_usage(directory).free - RESERVE)
     if byte_limit <= 0:
@@ -164,9 +202,9 @@ def download_video(url, progress_callback, cancel_event, directory):
                                percent=min(size / total, 1) if total else None,
                                speed=data.get("speed"), eta=data.get("eta")))
 
-    target = Path(directory) / "source.mp4"
+    target = Path(directory) / "source.%(ext)s"
     opts = {
-        "format": "bestvideo[ext=mp4][height<=720]/best[ext=mp4][height<=720]",
+        "format": "bestvideo[ext=mp4][height<=720]/bestvideo[ext=webm][height<=720]/best[ext=mp4][height<=720]",
         "outtmpl": str(target), "noplaylist": True, "quiet": True,
         "max_filesize": byte_limit, "retries": 2,
         "progress_hooks": [progress], "cachedir": False,
@@ -183,7 +221,17 @@ def download_video(url, progress_callback, cancel_event, directory):
         if info.get("is_live") or not duration or not math.isfinite(duration) or duration <= 0:
             raise ValueError("Choose a completed recording with a known duration.")
         _check_cancelled(cancel_event)
-        downloader.process_ie_result(info, download=True)
+        boards = [f for f in info.get("formats", []) if f.get("format_note") == "storyboard"
+                  and f.get("fragments") and f.get("fps") and f.get("width", 0) >= 160]
+        try:
+            downloader.process_ie_result(info, download=True)
+        except (youtube_dl.utils.DownloadError, youtube_dl.utils.ExtractorError):
+            _check_cancelled(cancel_event)
+            if not boards:
+                raise
+            return max(boards, key=lambda f: f["width"]), duration
+        target = next((Path(directory) / name for name in ("source.mp4", "source.webm")
+                       if (Path(directory) / name).is_file()), target)
     if not target.exists() or target.stat().st_size > byte_limit:
         raise ValueError("No recording within the download limit was available.")
     return str(target), duration
@@ -203,7 +251,7 @@ def extract_frames(
         "-hide_banner",
         "-loglevel",
         "error",
-        "-protocol_whitelist", "file", "-f", "mov", "-threads", "2",
+        "-protocol_whitelist", "file", "-f", "matroska" if str(video_path).endswith(".webm") else "mov", "-threads", "2",
         "-ss", str(start_seconds),
         "-i",
         video_path,
@@ -669,15 +717,24 @@ def _process_video_job(url, options, job):
                     message=f"{fraction * 100:.0f}% of the video scanned",
                 )
 
-            frames = extract_frames(
-                video_path,
-                thumbnail_dir,
-                interval,
-                start_seconds=start,
-                progress_callback=extraction_progress,
-                cancel_event=job["cancel_event"],
-                duration_seconds=duration,
-            )
+            preview = isinstance(video_path, dict)
+            if preview:
+                board = video_path
+                interval = round(1 / board["fps"], 2)
+                set_stage("reading lower-resolution YouTube previews")
+                with youtube_dl.YoutubeDL({"quiet": True, "socket_timeout": 15}) as client:
+                    frames = preview_frames(client, board, temp_dir, start, start + duration,
+                                            job["cancel_event"], extraction_progress)
+            else:
+                frames = extract_frames(
+                    video_path,
+                    thumbnail_dir,
+                    interval,
+                    start_seconds=start,
+                    progress_callback=extraction_progress,
+                    cancel_event=job["cancel_event"],
+                    duration_seconds=duration,
+                )
             if not frames:
                 raise RuntimeError("FFmpeg did not extract any frames from this video.")
 
@@ -726,14 +783,29 @@ def _process_video_job(url, options, job):
                 )
 
             set_stage("detecting unique slide changes")
-            unique_slides = detect_slide_changes(
-                slide_candidates,
-                sensitivity=options["sensitivity"],
-                deduplicate=options["deduplicate"],
-                presenter_mask=presenter_mask,
-                cancel_event=job["cancel_event"],
-                pre_change_seconds=options["pre_change_seconds"],
-            )
+            if preview:
+                # A single preview may represent an entire slide. Do not require a pause.
+                keep = []
+                previous = None
+                for i, (stamp, frame) in enumerate(slide_candidates):
+                    _check_cancelled(job["cancel_event"])
+                    if is_near_black_frame(frame):
+                        continue
+                    if previous is not None and options["deduplicate"] and are_slides_duplicate(
+                            previous, frame, presenter_mask, .003):
+                        continue
+                    keep.append(slide_candidates.entries[i])
+                    previous = frame
+                unique_slides = FrameCollection(keep)
+            else:
+                unique_slides = detect_slide_changes(
+                    slide_candidates,
+                    sensitivity=options["sensitivity"],
+                    deduplicate=options["deduplicate"],
+                    presenter_mask=presenter_mask,
+                    cancel_event=job["cancel_event"],
+                    pre_change_seconds=options["pre_change_seconds"],
+                )
             if not unique_slides:
                 raise RuntimeError("No unique slides detected.")
 
@@ -752,6 +824,8 @@ def _process_video_job(url, options, job):
                 message=f"{len(slide_texts)} slides exported in {len(parts)} part(s) · sampled every {interval:g}s.",
                 result={
                     "url": url,
+                    "preview": (f"YouTube refused full video access. These are {board['width']} × {board['height']} previews "
+                                f"about {interval:g} seconds apart. Timestamps are approximate. Small writing and brief changes may be missing.") if preview else None,
                     "slide_texts": slide_texts,
                     "parts": parts,
                     "exports": exports,
@@ -808,9 +882,9 @@ def main():
             default_url = ""
         youtube_url = st.text_input("YouTube video", value=f"https://youtu.be/{default_url}" if default_url else "", placeholder="https://www.youtube.com/watch?v=…").strip()
     if source == "YouTube link":
-        st.caption("If YouTube blocks cloud access, try [SlideNotes on your computer](https://github.com/Shanu1110/yt-slide#run-locally) or upload an MP4.")
+        st.caption("If full video access fails, SlideNotes automatically tries lower-resolution YouTube previews.")
     st.caption(f"Up to 720p · {MAX_DOWNLOAD_BYTES // 1024**3} GB link limit · 300 MB uploads · up to {MAX_HOURS} hours per run. Use videos you have permission to process. Video working files are removed after processing. Clear results to delete temporary exports.")
-    st.info("We keep the last stable view before changes and sample continuous motion every 10 seconds. For code or handwriting, use high sensitivity. If a link fails, try an MP4 upload.")
+    st.info("We keep the last stable view before changes and sample continuous motion every 10 seconds. For code or handwriting, use high sensitivity. Preview timing depends on YouTube.")
 
     col_interval, col_sensitivity = st.columns(2)
     with col_interval:
@@ -1012,6 +1086,8 @@ def main():
                 st.session_state["slide_texts"] = result["slide_texts"]
                 st.rerun(scope="app")
             st.success(message)
+            if result.get("preview"):
+                st.warning(result["preview"])
             st.caption(
                 "Stage times: "
                 + " · ".join(
