@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 import re
 from urllib.parse import parse_qs
 from limits import JOB_SEMAPHORE
+from remote_jobs import remote_job, show_downloads
 
 HOSTED = os.getenv("HOSTED", "1") == "1"
 MAX_DOWNLOAD_BYTES = (2 if HOSTED else 20) * 1024**3
@@ -166,7 +167,7 @@ def download_video(url, progress_callback, cancel_event, directory):
 
     target = Path(directory) / "source.%(ext)s"
     opts = {
-        "format": "bestvideo[height>=360][height<=720][ext~='^(mp4|webm)$']/best[ext=mp4][height>=360][height<=720]",
+        "format": "bestvideo[height=720][ext~='^(mp4|webm)$']/best[ext=mp4][height=720]",
         "outtmpl": str(target), "noplaylist": True, "quiet": True,
         "max_filesize": byte_limit, "retries": 2,
         "progress_hooks": [progress], "cachedir": False,
@@ -180,7 +181,7 @@ def download_video(url, progress_callback, cancel_event, directory):
     with youtube_dl.YoutubeDL(opts) as downloader:
         info = downloader.extract_info(_validate_youtube_url(url), download=False, process=False)
         duration = info.get("duration")
-        if info.get("is_live") or not duration or not math.isfinite(duration) or duration <= 0:
+        if info.get("is_live") or not duration or not math.isfinite(duration) or duration <= 0 or duration > 86400:
             raise ValueError("Choose a completed recording with a known duration.")
         _check_cancelled(cancel_event)
         downloader.process_ie_result(info, download=True)
@@ -651,7 +652,7 @@ def _process_video_job(url, options, job):
                 ], capture_output=True, timeout=20, check=True)
                 duration = float(probe.stdout)
             else:
-                set_stage("downloading video (up to 720p)")
+                set_stage("downloading native 720p video")
                 video_path, duration = download_video(
                     url, download_progress, job["cancel_event"], temp_dir
                 )
@@ -666,8 +667,8 @@ def _process_video_job(url, options, job):
                     "-of", "csv=p=0", video_path
                 ], capture_output=True, timeout=20, check=True)
                 width, height = map(int, probe.stdout.strip().split(b",")[:2])
-                if height < 360:
-                    raise ValueError("No video stream of at least 360p was available.")
+                if height != 720:
+                    raise ValueError("A native 720p source is required.")
                 source_size = f"{width} × {height} source · "
             start = options.get("start_seconds", 0)
             duration, interval = plan_scan(
@@ -784,12 +785,12 @@ def _process_video_job(url, options, job):
         elif "403" in reason:
             detail = "YouTube denied access to the video stream (403)."
         elif "format" in reason:
-            detail = "YouTube did not provide a playable stream to the cloud server."
+            detail = "YouTube did not provide a playable 720p stream to this server."
         elif "429" in reason:
             detail = "YouTube is limiting requests. Please try again later."
         else:
             detail = "YouTube could not deliver this video to the server."
-        _update_job(job, status="error", message=detail + " Use browser capture below to save slides while the video plays.")
+        _update_job(job, status="error", message=detail + " No low-resolution previews were substituted.")
     except Exception as error:
         logger.exception("Video processing failed while %s", stage)
         detail = str(error) if isinstance(error, ValueError) or not HOSTED else "Try a shorter MP4 upload. Some YouTube videos are unavailable from this server."
@@ -822,15 +823,11 @@ def main():
         if not re.fullmatch(r"[a-zA-Z0-9_-]{11}", default_url):
             default_url = ""
         youtube_url = st.text_input("YouTube video", value=f"https://youtu.be/{default_url}" if default_url else "", placeholder="https://www.youtube.com/watch?v=…").strip()
+    use_queue = source == "YouTube link" and os.environ.get("SLIDENOTES_QUEUE", "1" if os.name != "nt" else "0") == "1"
+    if use_queue:
+        st.caption("The site owner’s computer processes public video links one at a time. Keep this tab open. Download links expire after one hour.")
     if source == "YouTube link":
-        st.caption("YouTube extraction requires a 360p or higher video stream. We prefer 720p.")
-        if youtube_url:
-            try:
-                video_id = _validate_youtube_url(youtube_url).split("=")[-1]
-            except ValueError:
-                pass
-            else:
-                st.link_button("Capture while watching instead", "https://shanu1110.github.io/yt-slide/?video=" + video_id)
+        st.caption("Use a public tutorial with a 720p stream. Each export uses native video frames.")
     st.caption(f"Up to 720p · {MAX_DOWNLOAD_BYTES // 1024**3} GB link limit · 300 MB uploads · up to {MAX_HOURS} hours per run. Use videos you have permission to process. Video working files are removed after processing. Clear results to delete temporary exports.")
     st.info("We keep the last stable view before changes and sample continuous motion every 10 seconds. For code or handwriting, use high sensitivity.")
 
@@ -977,7 +974,6 @@ def main():
         job = {
             "id": hashlib.sha256(f"{youtube_url}|{time.time()}".encode()).hexdigest()[:12],
             "status": "running",
-            "capture_link": None if upload else "https://shanu1110.github.io/yt-slide/?video=" + _validate_youtube_url(youtube_url).split("=")[-1],
             "stage": "starting",
             "progress": None,
             "message": "",
@@ -1002,7 +998,7 @@ def main():
             "end_seconds": end_minutes * 60,
         }
         worker = threading.Thread(
-            target=_process_video_job,
+            target=remote_job if use_queue else _process_video_job,
             args=(youtube_url.strip(), options, job),
             daemon=True,
         )
@@ -1028,6 +1024,8 @@ def main():
             if st.button("Cancel processing", key=f"cancel-{job['id']}"):
                 job["cancel_event"].set()
                 st.warning("Cancelling safely; the current stage may take a moment to stop.")
+        elif status == "downloads":
+            show_downloads(job)
         elif status == "complete":
             if result and st.session_state["processed_url"] != result["url"]:
                 st.session_state["processed_url"] = result["url"]
@@ -1046,10 +1044,6 @@ def main():
             st.warning(message)
         elif status == "error":
             st.error(message)
-            if job.get("capture_link") and "YouTube" in message:
-                st.link_button("Capture the playing YouTube tab", job["capture_link"], type="primary")
-                st.caption("Desktop Chrome or Edge · choose 720p playback and share only the video tab. No upload or installation.")
-
     if job_running or current_job is not None:
         render_video_job()
 
