@@ -1,34 +1,39 @@
 # SlideNotes
 
-Convert a tutorial you have permission to process into a widescreen PowerPoint deck and landscape PDF. The slides are screenshots. Optional English OCR adds searchable text to the PDF, speaker notes to PowerPoint and a plain text download.
+[Open SlideNotes](https://shanu-slidenotes.streamlit.app/) and paste a public YouTube tutorial you have permission to process. Keep the tab open while processing. Select the PowerPoint or PDF link for each part. Slide images are screenshots, not editable text. OCR is optional.
 
-## Run locally
+## Hosted workflow
 
-Install Python 3.12 or 3.13, FFmpeg (including ffprobe), and Tesseract with English language data. Put the executables on PATH.
+- Streamlit validates the URL and submits only its 11-character video ID and supported capture options to the queue. MP4 uploads continue to use the separate Streamlit processing path.
+- The Render service runs a single queue process with temporary storage. It accepts up to four active jobs and eight submissions per rolling hour. Links work for anyone who has the URL and expire after one hour or a service restart. Do not use private or confidential material.
+- An owner-operated computer claims jobs via outgoing HTTPS, validates the ID and options again, and fetches a public native 720p stream. No visitor credentials or session cookies are required. The video never goes through the relay. Only the exported files and processing status are sent back.
+- The processor runs one job at a time. The computer must be awake and online. Requests may fail if YouTube restricts the stream or if the video lacks a supported 720p format. Some tutorials have no usable public track.
+- Jobs are limited to 2 GB per link and six hours per section. Uploaded MP4s have a 300 MB limit. Each numbered pair contains up to 100 captures in order. Each export file must fit within the queue's 128 MB per-file transfer limit. Free-tier compute hours, disk space, and outbound transfer quotas still apply. Monitor them in the hosting dashboard.
+
+## Owner controls on Windows
+
+From the project directory in PowerShell, run one of the following.
+
+~~~powershell
+.\manage-worker.ps1 status
+.\manage-worker.ps1 start
+.\manage-worker.ps1 stop
+~~~
+
+Start is required after a restart or sign-out. Stop waits for the current request. Changes to the processor code take effect after stopping and starting the worker. Keep the ignored .worker directory private. It contains the unique local token and logs. Never commit or share the token. An installation on a different PC requires new credentials and a corresponding verifier in relay.py. The public verifier is a SHA-256 digest of a randomly generated 48-byte secret encoded as hexadecimal text.
+
+## Local development
+
+Install Python 3.13, FFmpeg including ffprobe, Node.js 24 and Tesseract English. Place executables on PATH. Then run:
 
 ~~~sh
 python -m pip install -r requirements.txt
+python -m unittest test_app test_relay
 python -m streamlit run app.py
 ~~~
 
-Run tests with `python -m unittest test_app`. The default profile limits recordings to six hours per run, 300 MB per MP4 upload and 2 GB per YouTube download. Set HOSTED=0 only on a personal machine for higher limits.
-
-## Deploy on Streamlit Community Cloud
-
-Choose this GitHub repository, branch main, entry file app.py and Python 3.12. packages.txt supplies system dependencies. No API keys are required. The app processes one job at a time per process. Large files, OCR and concurrent sessions can exceed free hosting resources.
+For independent development set SLIDENOTES_QUEUE=0. Linux defaults to the hosted queue and Windows defaults to direct local processing. A fork should configure its own BASE in job_settings.py and its own authentication verifier before enabling a public queue. The root Dockerfile deploys only the relay. The Streamlit entry point is app.py.
 
 ## Capture settings
 
-Sampling adjusts to the duration and available temporary disk, up to three seconds per sample. Longer recordings can be processed in sections with original timestamps. The full source must fit the input limits. Every detected capture is exported in order. Each numbered PowerPoint and PDF pair holds up to 100 slides. Select each part for download without rerunning extraction.
-
-Start at half-second sampling and a half-second lead. A pause of two samples generally produces a capture. Continuous changes get checkpoints every ten seconds. Lower sensitivity for cursor movement or camera noise. A fixed webcam corner mask ignores changes there and can hide important edits from detection. It does not erase the speaker from the screenshot. Quick flashes and obscured content may be missed.
-
-## Privacy and availability
-
-The server processes video files in a temporary job folder and removes it on normal job exit. Preview images and export files use temporary session storage. Clear results or start another job to remove them. Uploads and downloads can remain in session memory. Download files to your device before leaving. There is no permanent export library. Use local mode for confidential material. YouTube may block hosted requests or require additional runtime support. Use an authorized MP4 if that happens.
-
-## Browser capture
-
-If YouTube refuses the server request, open [browser capture](https://shanu1110.github.io/yt-slide/) in desktop Chrome or Edge. Open the video, set playback quality to 720p, then share only that tab. Play it full screen. Stop sharing to finish. Save the PDF and PowerPoint parts before closing the page. No audio or video is uploaded. Capture depends on actual playback quality, tab dimensions, browser permissions and timing. It cannot restore detail from a low-resolution stream.
-
-The static site in docs uses browser bundles from jspdf and pptxgenjs. The hosted Python app accepts YouTube streams of 360p through 720p and never exports storyboard thumbnails.
+Start with half-second sampling and a half-second lead. A pause of two samples generally produces a capture. Continuous changes get checkpoints every ten seconds. The app widens the sampling interval on long recordings to fit temporary storage. Lower sensitivity for cursor movement or noise. A webcam mask ignores edits in that region too. Short flashes and content hidden by speakers can be missed. The image dimensions may shrink slightly when black borders are trimmed.
