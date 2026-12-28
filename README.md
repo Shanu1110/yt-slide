@@ -27,4 +27,8 @@ Start at half-second sampling and a half-second lead. A pause of two samples gen
 
 The server processes video files in a temporary job folder and removes it on normal job exit. Preview images and export files use temporary session storage. Clear results or start another job to remove them. Uploads and downloads can remain in session memory. Download files to your device before leaving. There is no permanent export library. Use local mode for confidential material. YouTube may block hosted requests or require additional runtime support. Use an authorized MP4 if that happens.
 
-If the cloud host cannot fetch a YouTube link, start the local app on the default port using the command above. The cloud error panel includes an **Open in local SlideNotes** button that passes only the video ID to localhost. Click Extract slides there. This requires the local server to be running. You can also use MP4 upload directly on the hosted site.
+## Browser capture
+
+If YouTube refuses the server request, open [browser capture](https://shanu1110.github.io/yt-slide/) in desktop Chrome or Edge. Open the video, set playback quality to 720p, then share only that tab. Play it full screen. Stop sharing to finish. Save the PDF and PowerPoint parts before closing the page. No audio or video is uploaded. Capture depends on actual playback quality, tab dimensions, browser permissions and timing. It cannot restore detail from a low-resolution stream.
+
+The static site in docs uses browser bundles from jspdf and pptxgenjs. The hosted Python app accepts YouTube streams of 360p through 720p and never exports storyboard thumbnails.

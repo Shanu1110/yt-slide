@@ -789,7 +789,7 @@ def _process_video_job(url, options, job):
             detail = "YouTube is limiting requests. Please try again later."
         else:
             detail = "YouTube could not deliver this video to the server."
-        _update_job(job, status="error", message=detail + " Upload an authorized MP4 copy instead. You can also run SlideNotes locally.")
+        _update_job(job, status="error", message=detail + " Use browser capture below to save slides while the video plays.")
     except Exception as error:
         logger.exception("Video processing failed while %s", stage)
         detail = str(error) if isinstance(error, ValueError) or not HOSTED else "Try a shorter MP4 upload. Some YouTube videos are unavailable from this server."
@@ -824,6 +824,13 @@ def main():
         youtube_url = st.text_input("YouTube video", value=f"https://youtu.be/{default_url}" if default_url else "", placeholder="https://www.youtube.com/watch?v=…").strip()
     if source == "YouTube link":
         st.caption("YouTube extraction requires a 360p or higher video stream. We prefer 720p.")
+        if youtube_url:
+            try:
+                video_id = _validate_youtube_url(youtube_url).split("=")[-1]
+            except ValueError:
+                pass
+            else:
+                st.link_button("Capture while watching instead", "https://shanu1110.github.io/yt-slide/?video=" + video_id)
     st.caption(f"Up to 720p · {MAX_DOWNLOAD_BYTES // 1024**3} GB link limit · 300 MB uploads · up to {MAX_HOURS} hours per run. Use videos you have permission to process. Video working files are removed after processing. Clear results to delete temporary exports.")
     st.info("We keep the last stable view before changes and sample continuous motion every 10 seconds. For code or handwriting, use high sensitivity.")
 
@@ -970,7 +977,7 @@ def main():
         job = {
             "id": hashlib.sha256(f"{youtube_url}|{time.time()}".encode()).hexdigest()[:12],
             "status": "running",
-            "local_link": None if upload else "http://localhost:8501/?video=" + _validate_youtube_url(youtube_url).split("=")[-1],
+            "capture_link": None if upload else "https://shanu1110.github.io/yt-slide/?video=" + _validate_youtube_url(youtube_url).split("=")[-1],
             "stage": "starting",
             "progress": None,
             "message": "",
@@ -1039,10 +1046,9 @@ def main():
             st.warning(message)
         elif status == "error":
             st.error(message)
-            if job.get("local_link") and "YouTube" in message:
-                st.markdown("**Use the same link on your computer**")
-                st.caption("If you have the local app running on port 8501, open the link below. Otherwise use Upload MP4 or follow the local setup instructions.")
-                st.link_button("Open in local SlideNotes", job["local_link"])
+            if job.get("capture_link") and "YouTube" in message:
+                st.link_button("Capture the playing YouTube tab", job["capture_link"], type="primary")
+                st.caption("Desktop Chrome or Edge · choose 720p playback and share only the video tab. No upload or installation.")
 
     if job_running or current_job is not None:
         render_video_job()
