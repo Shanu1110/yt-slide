@@ -253,3 +253,21 @@ class TestSlides(unittest.TestCase):
                 with patch.object(app.requests, "post", side_effect=RuntimeError("boom")):
                     texts = app.extract_ocr_parallel([p])
                     self.assertIn("FALLBACK", texts[0].upper())
+
+    def test_streamlit_only_default_and_secrets_lookup(self):
+        from unittest.mock import patch
+        import os
+        from streamlit.testing.v1 import AppTest
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SLIDENOTES_QUEUE", None)
+            with patch.object(app.os, "name", "posix"):
+                self.assertEqual(app._config_value("SLIDENOTES_QUEUE", "0"), "0")
+            with patch.object(app.st, "secrets", {"GEMINI_API_KEY": "from-secret"}):
+                os.environ.pop("GEMINI_API_KEY", None)
+                self.assertEqual(app._config_value("GEMINI_API_KEY", ""), "from-secret")
+        ui = AppTest.from_file(str(Path(__file__).with_name("app.py"))).run(timeout=30)
+        self.assertFalse(ui.exception)
+        captions = " ".join(c.value for c in ui.caption)
+        self.assertNotIn("Optional queue mode is enabled", captions)
+        self.assertNotIn("owner's computer processes", captions)

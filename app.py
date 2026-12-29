@@ -82,6 +82,20 @@ from limits import JOB_SEMAPHORE
 from remote_jobs import remote_job, show_downloads
 from instagram_post import render_instagram
 
+def _config_value(name, default=""):
+    """Read configuration from environment variables first, then Streamlit Secrets."""
+    value = os.environ.get(name)
+    if value is not None and str(value).strip():
+        return str(value).strip()
+    try:
+        secret = st.secrets.get(name)
+        if secret is not None and str(secret).strip():
+            return str(secret).strip()
+    except Exception:
+        pass
+    return default
+
+
 HOSTED = os.getenv("HOSTED", "1") == "1"
 MAX_DOWNLOAD_BYTES = (2 if HOSTED else 20) * 1024**3
 SLIDES_PER_PART = 100
@@ -450,7 +464,7 @@ def grab_remote_frames(stream_url, http_headers, timestamps, options, cancel_eve
     if not FFMPEG_PATH:
         raise RuntimeError("FFmpeg was not found.")
     header_args = _ffmpeg_header_args(http_headers)
-    max_workers = min(4, max(1, len(timestamps)))
+    max_workers = min(3 if HOSTED else 4, max(1, len(timestamps)))
 
     def fetch_one(ts):
         _check_cancelled(cancel_event)
@@ -948,18 +962,22 @@ def format_timestamp(seconds):
     return f"{minutes:02d}:{secs}"
 
 
-def extract_ocr_parallel(image_paths, cancel_event=None, progress_cb=None):
+def extract_ocr_parallel(image_paths, cancel_event=None, progress_cb=None, gemini_key="", gemini_model=""):
     """Run OCR concurrently across slide images in exact input order.
 
-    Uses Tesseract locally by default. If GEMINI_API_KEY is set on the processing
-    host, uses Gemini Vision REST API for better math and handwriting accuracy,
-    falling back to Tesseract if an individual request fails.
+    Uses Tesseract locally by default. If GEMINI_API_KEY is configured (env var
+    or Streamlit Secrets), uses Gemini Vision REST API for better math and
+    handwriting accuracy, falling back to Tesseract if an individual request fails.
     """
     if not image_paths:
         return []
-    gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    gemini_model = os.environ.get("GEMINI_OCR_MODEL", "gemini-2.0-flash").strip() or "gemini-2.0-flash"
-    workers = min(4 if gemini_key else 6, max(2, os.cpu_count() or 2))
+    gemini_key = (gemini_key or os.environ.get("GEMINI_API_KEY", "")).strip()
+    gemini_model = (gemini_model or os.environ.get("GEMINI_OCR_MODEL", "gemini-2.0-flash")).strip() or "gemini-2.0-flash"
+    # Keep OCR subprocess count conservative on hosted Streamlit containers (~1 GB RAM).
+    default_cap = 2 if HOSTED and not gemini_key else (4 if gemini_key else 6)
+    env_cap = os.environ.get("SLIDENOTES_OCR_WORKERS", "").strip()
+    cap = int(env_cap) if env_cap.isdigit() and int(env_cap) > 0 else default_cap
+    workers = min(cap, max(1, os.cpu_count() or 2))
 
     def read_text(path):
         _check_cancelled(cancel_event)
@@ -985,7 +1003,7 @@ def extract_ocr_parallel(image_paths, cancel_event=None, progress_cb=None):
     return results
 
 
-def export_parts(entries, folder, ocr, job, single=False):
+def export_parts(entries, folder, ocr, job, single=False, gemini_key="", gemini_model=""):
     """Export contiguous groups and keep only one group of JPEGs in RAM."""
     parts, previews = [], []
     count = len(entries)
@@ -1006,7 +1024,8 @@ def export_parts(entries, folder, ocr, job, single=False):
                 _update_job(job, progress=(base + done) / count,
                             message=f"Part {part_no} · OCR {base + done:,} / {count:,} slides")
             notes_list = extract_ocr_parallel(
-                [img for _, img in saved], job["cancel_event"], ocr_progress
+                [img for _, img in saved], job["cancel_event"], ocr_progress,
+                gemini_key=gemini_key, gemini_model=gemini_model,
             )
         else:
             notes_list = [""] * len(saved)
@@ -1405,7 +1424,9 @@ def _process_video_job(url, options, job):
             exports_dir = Path(exports.name)
             slide_texts, parts = export_parts(
                 unique_slides.entries, exports_dir, should_ocr, job,
-                single=options["deduplicate"]
+                single=options["deduplicate"],
+                gemini_key=options.get("gemini_key", ""),
+                gemini_model=options.get("gemini_model", ""),
             )
             docx_path = None
             if want_docx:
@@ -1446,15 +1467,15 @@ def _process_video_job(url, options, job):
     except (youtube_dl.utils.DownloadError, youtube_dl.utils.ExtractorError) as error:
         reason = str(error).lower()
         if "bot" in reason or "sign in" in reason:
-            detail = "YouTube requires sign-in from this server."
+            detail = "YouTube requires sign-in from this cloud IP. Use Upload MP4, try again later, or enable the optional local worker queue."
         elif "403" in reason:
-            detail = "YouTube denied access to the video stream (403)."
+            detail = "YouTube denied access to the video stream (403). Use Upload MP4 or enable the optional local worker queue."
         elif "format" in reason:
             detail = "YouTube did not provide a playable 720p stream to this server."
         elif "429" in reason:
             detail = "YouTube is limiting requests. Please try again later."
         else:
-            detail = "YouTube could not deliver this video to the server."
+            detail = "YouTube could not deliver this video directly. Use Upload MP4 if this keeps happening."
         _update_job(job, status="error", message=detail + " No low-resolution previews were substituted.")
     except Exception as error:
         logger.exception("Video processing failed while %s", stage)
@@ -1502,9 +1523,9 @@ def render_video(source):
             icon=":material/link:", placeholder="Paste a public YouTube video link",
             help=f"Choose a tutorial with a 720p stream. Up to {MAX_DOWNLOAD_BYTES // 1024**3} GB and {MAX_HOURS} hours.",
         ).strip()
-    use_queue = source == "YouTube" and os.environ.get("SLIDENOTES_QUEUE", "1" if os.name != "nt" else "0") == "1"
+    use_queue = source == "YouTube" and _config_value("SLIDENOTES_QUEUE", "0") == "1"
     if use_queue:
-        st.caption("The owner's computer processes public links one at a time. Keep this tab open. Downloads expire in 1 hour.")
+        st.caption("Optional queue mode is enabled. The owner's computer processes public links one at a time. Downloads expire in 1 hour.")
     deduplicate = st.radio(
         "Capture mode", ["Unique slides", "Every step"], horizontal=True, key="modes",
         help="Unique slides creates one PDF and one PowerPoint. Every step also samples continuous motion every 10 seconds and splits files every 100 captures.",
@@ -1520,7 +1541,7 @@ def render_video(source):
         include_video = out_cols[1].checkbox(
             "Also download video (MP4)",
             value=False,
-            help="Downloads 720p video with audio (capped at 128 MB on the hosted queue). Uses full download instead of storyboard shortcut.",
+            help="Downloads 720p H.264 MP4 with audio directly in Streamlit (no 128 MB cap unless optional Render queue is enabled). Uses full download instead of storyboard shortcut.",
         )
 
     with st.expander("Capture settings", icon=":material/tune:"):
@@ -1661,6 +1682,8 @@ def render_video(source):
                 with path.open("rb") as stream:
                     col.download_button(label, stream, file_name=fname, mime=mime,
                                         width="stretch", on_click="ignore")
+        if video_file and video_file.is_file() and video_file.stat().st_size > 150 * 1024**2:
+            st.caption(f"Large video ({video_file.stat().st_size / 1024**2:.0f} MB): browser downloads may take longer on hosted Streamlit.")
 
     if current_job and not job_running and st.button("Clear results"):
         if current_job.get("result"):
@@ -1709,6 +1732,8 @@ def render_video(source):
             "fast_storyboard": fast_storyboard,
             "export_docx": export_docx,
             "include_video": include_video,
+            "gemini_key": "" if use_queue else _config_value("GEMINI_API_KEY", ""),
+            "gemini_model": "" if use_queue else _config_value("GEMINI_OCR_MODEL", "gemini-2.0-flash"),
             "start_seconds": start_minutes * 60,
             "end_seconds": end_minutes * 60,
         }

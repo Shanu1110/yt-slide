@@ -2,13 +2,24 @@
 
 [Open SlideNotes](https://shanu-slidenotes.streamlit.app/) and paste a public YouTube tutorial you have permission to process. Keep the tab open while processing. Select the PowerPoint or PDF link for each part. Slide images are screenshots, not editable text. OCR is optional.
 
-## Hosted workflow
+## Default Streamlit-only workflow
 
-- Streamlit validates the URL and submits only its 11-character video ID and supported capture options to the queue. MP4 uploads continue to use the separate Streamlit processing path.
+SlideNotes runs **directly inside Streamlit** by default (`SLIDENOTES_QUEUE=0`)—no Render relay or separate owner computer is required.
+
+- YouTube links use two-pass fast extraction (storyboard sprite sheets → sparse 720p capture) with automatic fallback to full 720p download.
+- Outputs include PowerPoint (`.pptx`), PDF (`.pdf`), one editable Word file (`slides.docx`) with parallel OCR text from unique slides, and optional H.264 720p MP4 video with audio.
+- Optional **Gemini Vision OCR** can be enabled by adding `GEMINI_API_KEY` (and optional `GEMINI_OCR_MODEL`, default `gemini-2.0-flash`) in **Streamlit Cloud Secrets** or environment variables.
+- Instagram posts and MP4 uploads (up to 300 MB) also run directly in Streamlit.
+- On hosted Streamlit containers (`HOSTED=1`), OCR defaults to 2 concurrent workers to stay safely within free-tier RAM (override with `SLIDENOTES_OCR_WORKERS`).
+
+## Optional Render queue fallback
+
+If YouTube blocks or rate-limits Streamlit Cloud's datacenter IP for your videos, you can optionally re-enable the Render relay + Windows worker by setting `SLIDENOTES_QUEUE=1` (environment variable or Streamlit Secrets).
+
 - The Render service runs a single queue process with temporary storage. It accepts up to four active jobs and eight submissions per rolling hour. Links work for anyone who has the URL and expire after one hour or a service restart. Do not use private or confidential material.
-- An owner-operated computer claims jobs via outgoing HTTPS, validates the ID and options again, and fetches a public native 720p stream. No visitor credentials or session cookies are required. The video never goes through the relay. Only the exported files and processing status are sent back.
+- An owner-operated computer claims jobs via outgoing HTTPS, validates the ID and options again, and fetches a public native 720p stream. No visitor credentials or session cookies are required. The video never goes through the relay unless requested and within the 128 MB cap (or offloaded via optional Cloudflare R2).
 - The processor runs one job at a time. The computer must be awake and online. Requests may fail if YouTube restricts the stream or if the video lacks a supported 720p format. Some tutorials have no usable public track.
-- Jobs are limited to 2 GB per link and six hours per section. Uploaded MP4s have a 300 MB limit. Unique slides keeps the final state of each detected page in one PDF and one PowerPoint. Every step preserves intermediate captures in numbered pairs of up to 100. Each export file must fit within the queue's 128 MB per-file transfer limit. Free-tier compute hours, disk space, and outbound transfer quotas still apply. Monitor them in the hosting dashboard.
+- Jobs are limited to 2 GB per link and six hours per section. Uploaded MP4s have a 300 MB limit. Unique slides keeps the final state of each detected page in one PDF and one PowerPoint. Every step preserves intermediate captures in numbered pairs of up to 100. Free-tier compute hours, disk space, and outbound transfer quotas still apply. Monitor them in the hosting dashboard.
 
 ## Owner controls on Windows
 
@@ -32,7 +43,7 @@ python -m unittest test_app test_relay test_instagram
 python -m streamlit run app.py
 ~~~
 
-For independent development set SLIDENOTES_QUEUE=0. Linux defaults to the hosted queue and Windows defaults to direct local processing. A fork should configure its own BASE in job_settings.py and its own authentication verifier before enabling a public queue. The root Dockerfile deploys only the relay. The Streamlit entry point is app.py.
+Streamlit-only mode is the default everywhere (`SLIDENOTES_QUEUE=0`). Set `SLIDENOTES_QUEUE=1` only if you want to route YouTube jobs through your own Render relay and Windows worker. A fork should configure its own `BASE` in `job_settings.py` and its own authentication verifier before enabling a public queue. The root `Dockerfile` deploys only the optional relay. The Streamlit entry point is `app.py`.
 
 ## Fast extraction, Word notes, and video downloads
 
