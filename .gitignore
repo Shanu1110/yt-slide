@@ -9,3 +9,4 @@ __pycache__/
 node_modules/
 .worker/
 CHSL-all-steps.zip
+RENDER_LIMIT_GUIDE.md
