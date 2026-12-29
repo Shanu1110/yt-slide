@@ -1,8 +1,17 @@
 [theme]
-primaryColor = "#08766C"
-backgroundColor = "#FFFFFF"
-secondaryBackgroundColor = "#EDF6F4"
-textColor = "#173344"
+base = "light"
+primaryColor = "#087361"
+backgroundColor = "#F7F8F4"
+secondaryBackgroundColor = "#F2F6F4"
+textColor = "#173832"
+borderColor = "#D9E3DE"
+baseRadius = "0.75rem"
+buttonRadius = "0.75rem"
+showWidgetBorder = true
+showSidebarBorder = false
 
 [server]
 maxUploadSize = 300
+
+[client]
+toolbarMode = "minimal"

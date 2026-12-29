@@ -198,8 +198,7 @@ def render_instagram(st):
         placeholder="https://www.instagram.com/p/…\nhttps://www.instagram.com/p/…",
         help="Paste one public post per line. Repeated links repeat their photos.",
     )
-    st.caption("One link per line · Up to 10 posts and 100 MB combined. Photos follow the link order and each carousel’s original order. Videos are skipped.")
-    st.caption("Only use public posts you have permission to save.")
+    st.caption("One public link per line. Up to 10 posts and 100 MB. Photos stay in order. Videos are skipped.")
     try:
         codes = post_codes(links)
     except ValueError as exc:
@@ -207,7 +206,10 @@ def render_instagram(st):
         return
     if codes:
         st.write(f"{len(codes)} post{'s' if len(codes) != 1 else ''} selected")
-    if st.button("Create PDF and PowerPoint", disabled=not codes, type="primary", width="stretch"):
+    if st.button("Create PDF and PowerPoint", icon=":material/auto_awesome:", type="primary", width="stretch"):
+        if not codes:
+            st.warning("Paste at least one Instagram post link to get started.")
+            return
         st.session_state.pop("ig_result", None)
         bar = st.progress(0, text="Reading posts…")
         try:

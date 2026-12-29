@@ -915,13 +915,20 @@ def main():
     st.session_state.setdefault("slide_texts", None)
     st.session_state.setdefault("video_job", None)
 
-    st.set_page_config(page_title="SlideNotes", page_icon="📖", layout="centered")
-    st.title("SlideNotes")
-    st.write("Save a tutorial or Instagram photo post as a PDF and PowerPoint.")
-    source = st.radio("Source", ["YouTube link", "Instagram post", "Upload MP4"], horizontal=True)
-    if source == "Instagram post":
-        render_instagram(st)
-        return
+    import interface
+    st.set_page_config(page_title="SlideNotes", page_icon=":material/layers:", layout="wide")
+    st.html(Path(__file__).with_name("style.css"))
+    interface.header()
+    with st.container(key="workspace"):
+        source = interface.sources()
+        if source == "Instagram":
+            render_instagram(st)
+        else:
+            render_video(source)
+    interface.footer()
+
+
+def render_video(source):
     upload = None
     if source == "Upload MP4":
         upload = st.file_uploader("Choose a recording", type=["mp4"])
@@ -930,55 +937,56 @@ def main():
         default_url = st.query_params.get("video", "")
         if not re.fullmatch(r"[a-zA-Z0-9_-]{11}", default_url):
             default_url = ""
-        youtube_url = st.text_input("YouTube video", value=f"https://youtu.be/{default_url}" if default_url else "", placeholder="https://www.youtube.com/watch?v=…").strip()
-    use_queue = source == "YouTube link" and os.environ.get("SLIDENOTES_QUEUE", "1" if os.name != "nt" else "0") == "1"
+        youtube_url = st.text_input(
+            "YouTube link", value=f"https://youtu.be/{default_url}" if default_url else "",
+            icon=":material/link:", placeholder="Paste a public YouTube video link",
+            help=f"Choose a tutorial with a 720p stream. Up to {MAX_DOWNLOAD_BYTES // 1024**3} GB and {MAX_HOURS} hours.",
+        ).strip()
+    use_queue = source == "YouTube" and os.environ.get("SLIDENOTES_QUEUE", "1" if os.name != "nt" else "0") == "1"
     if use_queue:
-        st.caption("The site owner’s computer processes public video links one at a time. Keep this tab open. Download links expire after one hour.")
-    if source == "YouTube link":
-        st.caption("Use a public tutorial with a 720p stream. Each export uses native video frames.")
-    st.caption(f"Up to 720p · {MAX_DOWNLOAD_BYTES // 1024**3} GB link limit · 300 MB uploads · up to {MAX_HOURS} hours per run. Use videos you have permission to process. Video working files are removed after processing. Clear results to delete temporary exports.")
-    deduplicate = st.radio("What should we keep?", ["Unique slides", "Every step"], horizontal=True) == "Unique slides"
-    if deduplicate:
-        st.info("Keep the completed view of each slide in one PDF and one PowerPoint. Choose Every step for intermediate handwriting and animations.")
-    else:
-        st.info("Include intermediate steps and sample continuous motion every 10 seconds. Files split every 100 captures.")
+        st.caption("The owner's computer processes public links one at a time. Keep this tab open. Downloads expire in 1 hour.")
+    deduplicate = st.radio(
+        "Capture mode", ["Unique slides", "Every step"], horizontal=True, key="modes",
+        help="Unique slides creates one PDF and one PowerPoint. Every step also samples continuous motion every 10 seconds and splits files every 100 captures.",
+    ) == "Unique slides"
 
-    col_interval, col_sensitivity = st.columns(2)
-    with col_interval:
-        frame_interval = st.select_slider(
-            "Preferred sampling interval",
+    with st.expander("Capture settings", icon=":material/tune:"):
+        col_interval, col_sensitivity = st.columns(2)
+        with col_interval:
+            frame_interval = st.select_slider(
+                "Preferred sampling interval",
+                options=[0.5, 1.0, 2.0],
+                value=0.5,
+                format_func=lambda seconds: (
+                    f"{seconds:g} second" if seconds == 1 else f"{seconds:g} seconds"
+                ),
+                help="0.5-second sampling gives the closest match to the selected pre-transition capture time, at the cost of more processing.",
+            )
+        with col_sensitivity:
+            sensitivity = st.slider(
+                "Slide detection sensitivity",
+                min_value=1,
+                max_value=5,
+                value=5,
+                help="Level 4-5 is highly sensitive to single line additions, progressive bullets, and subtle text edits.",
+            )
+        pre_change_seconds = st.select_slider(
+            "Capture slide before transition",
             options=[0.5, 1.0, 2.0],
             value=0.5,
             format_func=lambda seconds: (
-                f"{seconds:g} second" if seconds == 1 else f"{seconds:g} seconds"
+                f"{seconds:g} second before" if seconds == 1 else f"{seconds:g} seconds before"
             ),
-            help="0.5-second sampling gives the closest match to the selected pre-transition capture time, at the cost of more processing.",
+            help="Selects the closest stable sampled frame before the detected change. Use 0.5-second sampling for the closest match to a 0.5-second offset.",
         )
-    with col_sensitivity:
-        sensitivity = st.slider(
-            "Slide detection sensitivity",
-            min_value=1,
-            max_value=5,
-            value=5,
-            help="Level 4-5 is highly sensitive to single line additions, progressive bullets, and subtle text edits.",
-        )
-    pre_change_seconds = st.select_slider(
-        "Capture slide before transition",
-        options=[0.5, 1.0, 2.0],
-        value=0.5,
-        format_func=lambda seconds: (
-            f"{seconds:g} second before" if seconds == 1 else f"{seconds:g} seconds before"
-        ),
-        help="Selects the closest stable sampled frame before the detected change. Use 0.5-second sampling for the closest match to a 0.5-second offset.",
-    )
-    st.caption("Long recordings automatically use wider sampling intervals, up to 3 seconds. Shorter sections preserve fast changes.")
-    with st.expander("Extract a time range (optional)"):
+        st.caption("Long recordings automatically use wider sampling intervals, up to 3 seconds. Shorter sections preserve fast changes.")
+        st.markdown("**Time range**")
         st.caption("For longer courses, export one section at a time. YouTube downloads still need to fit the full file limit.")
         left, right = st.columns(2)
         start_minutes = left.number_input("Start minute", min_value=0, value=0)
         end_minutes = right.number_input("End minute (0 for end of video)", min_value=0, value=0)
 
-    with st.expander("Advanced Options (Presenter & Cropping Controls)", expanded=False):
+        st.markdown("**Presenter and slide cleanup**")
         opt_col1, opt_col2 = st.columns(2)
         with opt_col1:
             ignore_presenter = st.checkbox(
@@ -1021,17 +1029,15 @@ def main():
                 help="Adds recognized slide text to the results. OCR can take extra time.",
             )
 
-    process_column, ppt_column, pdf_column = st.columns(
-        [1, 1, 1], vertical_alignment="bottom"
-    )
     current_job = st.session_state["video_job"]
     job_running = current_job is not None and current_job["status"] == "running"
-    with process_column:
-        process_video = st.button(
-            "Extract slides", type="primary",
-            disabled=not youtube_url or job_running,
-            width="stretch",
-        )
+    process_video = st.button(
+        "Extract slides", type="primary", icon=":material/auto_awesome:",
+        disabled=job_running, width="stretch",
+    )
+    if process_video and not youtube_url:
+        st.warning("Choose an MP4 to get started." if source == "Upload MP4" else "Paste a YouTube link to get started.")
+        return
 
     exports_match_url = (
         bool(youtube_url)
@@ -1048,6 +1054,7 @@ def main():
             )
         else:
             choice = 0
+        pdf_column, ppt_column = st.columns(2)
         _, _, ppt, pdf = parts[choice]
         for column, label, path, mime in (
             (ppt_column, "Download PowerPoint", ppt, "application/vnd.openxmlformats-officedocument.presentationml.presentation"),
