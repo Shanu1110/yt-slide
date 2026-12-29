@@ -7,3 +7,4 @@
 !Dockerfile
 !relay.py
 !job_settings.py
+!r2_storage.py
