@@ -82,6 +82,19 @@ class TestSlides(unittest.TestCase):
         self.assertEqual(sb["width"], 160)
         self.assertEqual(stream["ext"], "mp4")
 
+        fallback_info = {
+            "formats": [
+                {"format_note": "storyboard", "ext": "mhtml", "width": 160, "height": 90,
+                 "rows": 5, "columns": 5, "fragments": [{"url": "https://i.ytimg.com/s2", "duration": 10}]},
+                {"height": 1080, "ext": "mp4", "vcodec": "avc1.640028", "protocol": "https",
+                 "url": "https://example.com/1080.mp4", "tbr": 1500},
+                {"height": 360, "ext": "mp4", "vcodec": "avc1.42001E", "protocol": "https",
+                 "url": "https://example.com/360.mp4", "tbr": 400},
+            ]
+        }
+        _, fb_stream = app._best_storyboard_and_stream(fallback_info)
+        self.assertEqual(fb_stream["height"], 1080)
+
     def test_upload_with_docx(self):
         from docx import Document
 

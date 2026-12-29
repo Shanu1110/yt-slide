@@ -15,10 +15,56 @@ def _video_download_format(include_audio):
             "bestvideo[height=720][vcodec^=avc1][ext=mp4]+bestaudio[ext=m4a]/"
             "bestvideo[height=720][ext=mp4]+bestaudio[ext=m4a]/"
             "bestvideo[height=720]+bestaudio/"
+            "best[ext=mp4][height=720]/"
+            "best[height=720]/"
+            "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/"
+            "bestvideo[height<=720]+bestaudio/"
             "best[ext=mp4][height<=720]/"
-            "bestvideo[height=720][ext~='^(mp4|webm)$']"
+            "best[height<=720]/"
+            "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/"
+            "best[height<=1080]/"
+            "best"
         )
-    return "bestvideo[height=720][ext~='^(mp4|webm)$']/best[ext=mp4][height=720]"
+    return (
+        "bestvideo[height=720][ext~='^(mp4|webm)$']/"
+        "best[ext=mp4][height=720]/"
+        "bestvideo[height=720]/"
+        "best[height=720]/"
+        "bestvideo[height<=1080][height>=480][ext~='^(mp4|webm)$']/"
+        "best[height<=1080][height>=480]/"
+        "bestvideo[height<=720]/"
+        "best[height<=720]/"
+        "best"
+    )
+
+
+def _ytdlp_js_runtimes():
+    runtimes = {}
+    node_path = shutil.which("node")
+    if not node_path:
+        try:
+            import nodejs_wheel
+            candidate = Path(nodejs_wheel.__file__).parent / "bin" / ("node.exe" if os.name == "nt" else "node")
+            if candidate.is_file():
+                node_path = str(candidate)
+        except Exception:
+            node_path = None
+    if node_path:
+        runtimes["node"] = {"path": node_path}
+    else:
+        runtimes["node"] = {}
+    if shutil.which("deno"):
+        runtimes["deno"] = {}
+    return runtimes
+
+
+def _ffprobe_format_args(video_path):
+    lower = str(video_path).lower()
+    if lower.endswith((".webm", ".mkv")):
+        return ["-f", "matroska"]
+    if lower.endswith((".mp4", ".m4v", ".mov")):
+        return ["-f", "mov"]
+    return []
 
 
 def _ocr_image_gemini(image_path, api_key, model="gemini-2.0-flash"):
@@ -265,8 +311,7 @@ def download_video(url, progress_callback, cancel_event, directory, include_audi
         "outtmpl": str(target), "noplaylist": True, "quiet": True,
         "max_filesize": byte_limit, "retries": 2,
         "progress_hooks": [progress], "cachedir": False,
-        "js_runtimes": {"node": {}, "deno": {}},
-        "check_formats": "selected",
+        "js_runtimes": _ytdlp_js_runtimes(),
         "noprogress": True,
         "skip_unavailable_fragments": False,
         "fragment_retries": 1,
@@ -282,8 +327,18 @@ def download_video(url, progress_callback, cancel_event, directory, include_audi
             raise ValueError("Choose a completed recording with a known duration.")
         _check_cancelled(cancel_event)
         downloader.process_ie_result(info, download=True)
-        target = next((Path(directory) / name for name in ("source.mp4", "source.webm", "source.mkv")
-                       if (Path(directory) / name).is_file()), target)
+        found = next(
+            (Path(directory) / name for name in ("source.mp4", "source.webm", "source.mkv")
+             if (Path(directory) / name).is_file()),
+            None,
+        )
+        if found is None:
+            found = next(
+                (p for p in sorted(Path(directory).glob("source.*"))
+                 if p.is_file() and not p.name.endswith((".part", ".ytdl"))),
+                target,
+            )
+        target = found
     if not target.exists() or target.stat().st_size > byte_limit:
         raise ValueError("No recording within the download limit was available.")
     return str(target), duration
@@ -339,16 +394,23 @@ def _best_storyboard_and_stream(info):
     )
     direct = [
         fmt for fmt in formats
-        if fmt.get("height") == 720
+        if (fmt.get("height") or 0) >= 360
+        and (fmt.get("height") or 0) <= 1080
         and fmt.get("ext") in ("mp4", "webm")
         and fmt.get("vcodec") not in (None, "none")
         and fmt.get("protocol") in ("https", "http")
         and (fmt.get("url") or "").startswith(("https://", "http://"))
     ]
-    # Prefer mp4/h264-compatible streams for reliable fast HTTP range seeking.
+    # Prefer exact 720p, then mp4/h264 for reliable fast HTTP range seeking.
     stream = max(
         direct,
-        key=lambda f: (f.get("ext") == "mp4", str(f.get("vcodec", "")).startswith("avc"), f.get("tbr") or 0),
+        key=lambda f: (
+            f.get("height") == 720,
+            (f.get("height") or 0) >= 480,
+            f.get("ext") == "mp4",
+            str(f.get("vcodec", "")).startswith("avc"),
+            f.get("tbr") or 0,
+        ),
         default=None,
     )
     return storyboard, stream
@@ -359,7 +421,7 @@ def extract_storyboard_candidates(url, start_seconds, end_seconds, options, canc
     clean_url = _validate_youtube_url(url)
     opts = {
         "quiet": True, "noplaylist": True, "cachedir": False,
-        "js_runtimes": {"node": {}, "deno": {}},
+        "js_runtimes": _ytdlp_js_runtimes(),
         "socket_timeout": 20,
     }
     with youtube_dl.YoutubeDL(opts) as ydl:
@@ -590,7 +652,7 @@ def extract_frames(
         "-hide_banner",
         "-loglevel",
         "error",
-        "-protocol_whitelist", "file", "-f", "matroska" if str(video_path).endswith(".webm") else "mov", "-threads", str(FRAME_WORKERS),
+        "-protocol_whitelist", "file", *_ffprobe_format_args(video_path), "-threads", str(FRAME_WORKERS),
         "-ss", str(start_seconds),
         "-i",
         video_path,
@@ -1314,13 +1376,13 @@ def _process_video_job(url, options, job):
                     probe = subprocess.run([
                         shutil.which("ffprobe") or str(Path(FFMPEG_PATH).with_name("ffprobe.exe")),
                         "-v", "error", "-protocol_whitelist", "file",
-                        "-f", "matroska" if video_path.endswith((".webm", ".mkv")) else "mov",
+                        *_ffprobe_format_args(video_path),
                         "-select_streams", "v:0", "-show_entries", "stream=width,height",
                         "-of", "csv=p=0", video_path
                     ], capture_output=True, timeout=20, check=True)
                     width, height = map(int, probe.stdout.strip().split(b",")[:2])
-                    if (not include_video and height != 720) or (include_video and height > 720):
-                        raise ValueError("A native 720p source is required.")
+                    if height < 240:
+                        raise ValueError("No usable video resolution was returned by YouTube.")
                     source_size = f"{width} × {height} source · "
                 start = options.get("start_seconds", 0)
                 duration, interval = plan_scan(
@@ -1465,18 +1527,21 @@ def _process_video_job(url, options, job):
     except ProcessingCancelled:
         _update_job(job, status="cancelled", message="Processing cancelled.")
     except (youtube_dl.utils.DownloadError, youtube_dl.utils.ExtractorError) as error:
+        logger.warning("yt-dlp failed while %s: %s", stage, error)
         reason = str(error).lower()
         if "bot" in reason or "sign in" in reason:
             detail = "YouTube requires sign-in from this cloud IP. Use Upload MP4, try again later, or enable the optional local worker queue."
+        elif "only images are available" in reason:
+            detail = "YouTube only exposed storyboard thumbnails (no video stream) to this cloud IP. Download the video on your device and use Upload MP4, or re-enable the Render + local worker queue (SLIDENOTES_QUEUE=1)."
         elif "403" in reason:
             detail = "YouTube denied access to the video stream (403). Use Upload MP4 or enable the optional local worker queue."
         elif "format" in reason:
-            detail = "YouTube did not provide a playable 720p stream to this server."
+            detail = "YouTube did not expose a playable video format to this cloud IP (likely IP restriction or missing player format). Try Upload MP4, another video, or re-enable SLIDENOTES_QUEUE=1."
         elif "429" in reason:
             detail = "YouTube is limiting requests. Please try again later."
         else:
             detail = "YouTube could not deliver this video directly. Use Upload MP4 if this keeps happening."
-        _update_job(job, status="error", message=detail + " No low-resolution previews were substituted.")
+        _update_job(job, status="error", message=detail)
     except Exception as error:
         logger.exception("Video processing failed while %s", stage)
         detail = str(error) if isinstance(error, ValueError) or not HOSTED else "Try a shorter MP4 upload. Some YouTube videos are unavailable from this server."
