@@ -15,6 +15,13 @@ from job_settings import BASE, validated
 ROOT = Path(__file__).resolve().parent / ".worker"
 SESSION = requests.Session()
 SESSION.headers["Authorization"] = (ROOT / "token").read_text().strip()
+# Single worker, one short-lived entry. Never reuse relay keys or user uploads.
+_recent = {}
+
+
+def expire():
+    if time.monotonic() >= _recent.get("until", 0):
+        _recent.clear()
 logging.basicConfig(filename=ROOT / "worker.log",level=logging.INFO,
                     format="%(asctime)s %(message)s")
 
@@ -33,6 +40,7 @@ def work(ticket):
     if not re.fullmatch("[a-f0-9]{48}", key):
         raise ValueError("Invalid job reference")
     options = validated(ticket["data"])
+    signature = options.copy()
     url = "https://www.youtube.com/watch?v=" + options.pop("video")
     path = "/work/" + key
     job = dict(lock=threading.Lock(),cancel_event=threading.Event(),status="running",
@@ -40,13 +48,26 @@ def work(ticket):
     def report(message, progress=None, state="running"):
         call("POST",path,json=dict(state=state,message=message,progress=progress))
 
+    expire()
+    if _recent.get("signature") == signature:
+        try:
+            report("Reusing a recent identical 720p export", .9)
+            for name, data in _recent["files"]:
+                call("PUT", path + "/" + name, data=data)
+            report(_recent["message"] + " (recent export)", 1, "complete")
+            logging.info("Completed from recent export")
+        except InterruptedError:
+            logging.info("Job cancelled")
+        except (requests.RequestException,RuntimeError):
+            report("Could not transfer both files. Please retry.",state="error")
+        return
     thread = threading.Thread(target=_process_video_job,args=(url,options,job),daemon=True)
     thread.start()
     try:
         last = ""
         failures = 0
         while thread.is_alive():
-            thread.join(5)
+            thread.join(2)
             if not thread.is_alive():
                 break
             with job["lock"]:
@@ -79,6 +100,13 @@ def work(ticket):
                         time.sleep(3)
         report(job["message"],1,"complete")
         logging.info("Completed %s",job["message"])
+        logging.info("Stage seconds %s",result["timings"])
+        if len(result["parts"]) == 1:
+            ppt, pdf = result["parts"][0][2:]
+            if ppt.stat().st_size + pdf.stat().st_size <= 32 * 1024**2:
+                _recent.update(signature=signature, until=time.monotonic()+900,
+                               message=job["message"],
+                               files=[("part-001"+p.suffix,p.read_bytes()) for p in (ppt,pdf)])
     except InterruptedError:
         logging.info("Job cancelled")
     except Exception as error:
@@ -94,6 +122,7 @@ def work(ticket):
 if __name__=="__main__":
     logging.info("Worker started")
     while not (ROOT/"stop").exists():
+        expire()
         try:
             reply=call("POST","/work")
             if reply.status_code==200:

@@ -84,9 +84,10 @@ class FrameCollection:
 
     def __getitem__(self, index):
         timestamp, path = self.entries[index]
-        frame = cv2.imread(str(path))
+        frame = (cv2.imdecode(np.frombuffer(path, np.uint8), cv2.IMREAD_COLOR)
+                 if isinstance(path, bytes) else cv2.imread(str(path)))
         if frame is None:
-            raise RuntimeError(f"Could not read sampled frame: {path}")
+            raise RuntimeError(f"Could not read sampled frame {index}")
         return timestamp, frame
 
     def __iter__(self):
@@ -209,6 +210,64 @@ def download_video(url, progress_callback, cancel_event, directory):
     if not target.exists() or target.stat().st_size > byte_limit:
         raise ValueError("No recording within the download limit was available.")
     return str(target), duration
+
+
+def scan_native(video, folder, start, duration, interval, options, job, progress):
+    """Pipe full-size JPEGs, retaining compressed samples and spilling excess to disk."""
+    cancel = job["cancel_event"]
+    command = [
+        FFMPEG_PATH, "-v", "error", "-nostdin", "-protocol_whitelist", "file",
+        "-f", "matroska" if video.endswith(".webm") else "mov",
+        "-threads", str(min(12, os.cpu_count() or 4)), "-ss", str(start),
+        "-i", video, "-t", str(duration), "-map", "0:v:0", "-an", "-sn",
+        "-vf", f"fps={1 / interval:g}:round=up", "-q:v", "3", "-threads", "2",
+        "-f", "mpjpeg", "pipe:1",
+    ]
+    entries = []
+    ram = 0
+    with subprocess.Popen(command, stdout=subprocess.PIPE, bufsize=262144) as proc:
+        def samples():
+            stream = proc.stdout
+            while stream.readline() == b"--ffmpeg\r\n":
+                header = stream.readline()
+                if not header:
+                    return
+                if not header.startswith(b"Content-type: image/jpeg"):
+                    raise RuntimeError("Unexpected FFmpeg stream")
+                size = int(stream.readline().split(b":")[1])
+                if stream.readline().strip() or not 0 < size <= 8000000:
+                    raise RuntimeError("Invalid JPEG header")
+                data = stream.read(size)
+                if len(data) != size or stream.read(2) != b"\r\n":
+                    raise RuntimeError("Incomplete JPEG")
+                yield data
+
+        def filter_sample(data):
+            if options["filter_faces"]:
+                frame = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+                if is_full_screen_face(frame):
+                    return None
+            return data
+
+        try:
+            for i, data in enumerate(ordered_frames(filter_sample, samples(), cancel)):
+                if i % 20 == 0:
+                    progress(min(1., i * interval / duration))
+                if data is None:
+                    continue
+                if ram + len(data) > 256 * 1024**2:
+                    path = Path(folder) / f"sample-{i}.jpg"
+                    path.write_bytes(data)
+                    data = path
+                else:
+                    ram += len(data)
+                entries.append((start + i * interval, data))
+            if proc.wait(timeout=10):
+                raise RuntimeError("FFmpeg scan failed")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    return FrameCollection(entries)
 
 
 def extract_frames(
@@ -441,7 +500,7 @@ def are_slides_duplicate(slide1, slide2, presenter_mask=None, max_diff=0.0020):
 
 def is_near_black_frame(frame):
     """Rejects near-black transition frames without excluding dark presentation slides."""
-    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    gray = frame if frame.ndim == 2 else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     sample = cv2.resize(gray, (160, 90))
     return float(np.mean(sample)) < 10 and float(np.percentile(sample, 99.9)) < 25
 
@@ -465,6 +524,10 @@ def detect_slide_changes(
     # Most captures are within two seconds of the current sample.
     recent = {}
     def prepare(i):
+        if isinstance(frames, FrameCollection) and isinstance(frames.entries[i][1], bytes):
+            timestamp, data = frames.entries[i]
+            gray = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_REDUCED_GRAYSCALE_2)
+            return timestamp, gray, cv2.resize(gray, (640, 360))
         timestamp, frame = frames[i]
         return timestamp, frame, _small_gray(frame)
 
@@ -604,7 +667,10 @@ def export_parts(entries, folder, ocr, job, single=False):
         for timestamp, source in entries[offset:offset + size]:
             _check_cancelled(job["cancel_event"])
             image = folder / f"slide-{len(previews)+1:05d}.jpg"
-            shutil.copyfile(source, image)
+            if isinstance(source, bytes):
+                image.write_bytes(source)
+            else:
+                shutil.copyfile(source, image)
             notes = ""
             if ocr:
                 with Image.open(image) as slide:
@@ -781,55 +847,61 @@ def _process_video_job(url, options, job):
                     message=f"{fraction * 100:.0f}% of the video scanned",
                 )
 
-            frames = extract_frames(
-                video_path,
-                thumbnail_dir,
-                interval,
-                start_seconds=start,
-                progress_callback=extraction_progress,
-                cancel_event=job["cancel_event"],
-                duration_seconds=duration,
-            )
-            if not frames:
-                raise RuntimeError("FFmpeg did not extract any frames from this video.")
-
-            set_stage("filtering sampled frames")
-            processed_dir = Path(temp_dir) / "processed"
-            processed_dir.mkdir()
-            candidate_entries = []
-            total_frames = len(frames)
-            def process_frame(index):
-                _check_cancelled(job["cancel_event"])
-                timestamp, frame = frames[index]
-                if options["filter_faces"] and is_full_screen_face(frame):
-                    return None
-                processed_frame, _ = detect_slide_crop(
-                    frame,
-                    trim_borders=options["trim_borders"],
-                    enable_perspective=options["enable_perspective"],
+            native = (source_size and width <= 1280 and not options["trim_borders"]
+                      and not options["enable_perspective"] and options["deduplicate"])
+            if native:
+                slide_candidates = scan_native(video_path, temp_dir, start, duration, interval,
+                                               options, job, extraction_progress)
+            else:
+                frames = extract_frames(
+                    video_path,
+                    thumbnail_dir,
+                    interval,
+                    start_seconds=start,
+                    progress_callback=extraction_progress,
+                    cancel_event=job["cancel_event"],
+                    duration_seconds=duration,
                 )
-                processed_path = processed_dir / f"frame_{index:06d}.jpg"
-                if not cv2.imwrite(
-                    str(processed_path),
-                    processed_frame,
-                    [cv2.IMWRITE_JPEG_QUALITY, 92],
-                ):
-                    raise RuntimeError(f"Could not save processed frame {processed_path}.")
-                Path(frames.entries[index][1]).unlink(missing_ok=True)
-                return timestamp, processed_path
+                if not frames:
+                    raise RuntimeError("FFmpeg did not extract any frames from this video.")
 
-            prepared = ordered_frames(process_frame, range(total_frames), job["cancel_event"])
-            for index, entry in enumerate(prepared):
-                if entry is not None:
-                    candidate_entries.append(entry)
-                if index % 20 == 0 or index == total_frames - 1:
-                    _update_job(
-                        job,
-                        progress=(index + 1) / total_frames,
-                        message=f"{index + 1:,} / {total_frames:,} frames",
+                set_stage("filtering sampled frames")
+                processed_dir = Path(temp_dir) / "processed"
+                processed_dir.mkdir()
+                candidate_entries = []
+                total_frames = len(frames)
+                def process_frame(index):
+                    _check_cancelled(job["cancel_event"])
+                    timestamp, frame = frames[index]
+                    if options["filter_faces"] and is_full_screen_face(frame):
+                        return None
+                    processed_frame, _ = detect_slide_crop(
+                        frame,
+                        trim_borders=options["trim_borders"],
+                        enable_perspective=options["enable_perspective"],
                     )
+                    processed_path = processed_dir / f"frame_{index:06d}.jpg"
+                    if not cv2.imwrite(
+                        str(processed_path),
+                        processed_frame,
+                        [cv2.IMWRITE_JPEG_QUALITY, 92],
+                    ):
+                        raise RuntimeError(f"Could not save processed frame {processed_path}.")
+                    Path(frames.entries[index][1]).unlink(missing_ok=True)
+                    return timestamp, processed_path
 
-            slide_candidates = FrameCollection(candidate_entries)
+                prepared = ordered_frames(process_frame, range(total_frames), job["cancel_event"])
+                for index, entry in enumerate(prepared):
+                    if entry is not None:
+                        candidate_entries.append(entry)
+                    if index % 20 == 0 or index == total_frames - 1:
+                        _update_job(
+                            job,
+                            progress=(index + 1) / total_frames,
+                            message=f"{index + 1:,} / {total_frames:,} frames",
+                        )
+
+                slide_candidates = FrameCollection(candidate_entries)
             if not slide_candidates:
                 raise RuntimeError("No frames remained after filtering full-screen faces.")
 

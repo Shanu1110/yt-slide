@@ -36,6 +36,11 @@ class TestSlides(unittest.TestCase):
                 start_seconds=2, duration_seconds=2, cancel_event=threading.Event())
             self.assertEqual([t for t,_ in section],[2,2.5,3,3.5])
             self.assertLess(section[0][1][130:170].mean(),254)
+            streamed = app.scan_native(str(video), folder, 2, 2, .5,
+                {"filter_faces": False}, {"cancel_event": threading.Event()}, lambda _: None)
+            self.assertEqual([t for t,_ in streamed.entries], [2,2.5,3,3.5])
+            self.assertEqual(streamed[0][1].shape, (360,640,3))
+            self.assertLess(streamed[0][1][130:170].mean(),254)
             options = dict(upload=io.BytesIO(video.read_bytes()),
                 frame_interval=.5,filter_faces=True,trim_borders=True,enable_perspective=False,
                 ignore_presenter=True,presenter_location="auto",sensitivity=5,deduplicate=False,
