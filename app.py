@@ -124,9 +124,9 @@ logger = logging.getLogger(__name__)
 
 import re
 from urllib.parse import parse_qs
-from limits import JOB_SEMAPHORE
-from remote_jobs import remote_job, show_downloads
-from instagram_post import render_instagram
+from slidenotes.limits import JOB_SEMAPHORE
+from slidenotes.remote_jobs import remote_job, show_downloads
+from slidenotes.instagram_post import render_instagram
 
 def _config_value(name, default=""):
     """Read configuration from environment variables first, then Streamlit Secrets."""
@@ -1688,7 +1688,7 @@ def main():
     st.session_state.setdefault("slide_texts", None)
     st.session_state.setdefault("video_job", None)
 
-    import interface
+    from slidenotes import interface
     st.set_page_config(page_title="SlideNotes", page_icon=":material/layers:", layout="wide")
     st.html(Path(__file__).with_name("assets") / "style.css")
     interface.header()

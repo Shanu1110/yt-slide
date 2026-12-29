@@ -10,10 +10,10 @@ import requests
 
 os.environ["HOSTED"] = "1"
 from app import _process_video_job
-from job_settings import BASE, validated
-from r2_storage import r2_configured, upload_large_video
+from slidenotes.job_settings import BASE, validated
+from slidenotes.r2_storage import r2_configured, upload_large_video
 
-ROOT = Path(__file__).resolve().parent / ".worker"
+ROOT = Path(__file__).resolve().parent.parent / ".worker"
 SESSION = requests.Session()
 SESSION.headers["Authorization"] = (ROOT / "token").read_text().strip()
 # Single worker, one short-lived entry. Never reuse relay keys or user uploads.

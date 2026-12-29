@@ -5,7 +5,7 @@ from base64 import b64encode
 
 
 def artwork(name, css):
-    data = b64encode((Path(__file__).with_name("assets") / name).read_bytes()).decode()
+    data = b64encode((Path(__file__).resolve().parent.parent / "assets" / name).read_bytes()).decode()
     return f'<img alt="" class="{css}" src="data:image/svg+xml;base64,{data}">'
 
 

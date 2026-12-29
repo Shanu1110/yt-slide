@@ -5,8 +5,8 @@ import unittest
 from unittest.mock import patch
 from types import SimpleNamespace
 
-import relay
-from job_settings import validated
+from slidenotes import relay
+from slidenotes.job_settings import validated
 
 
 def settings():
@@ -78,7 +78,7 @@ class TestRelay(unittest.IsolatedAsyncioTestCase):
         from types import SimpleNamespace
         from unittest.mock import MagicMock
         import os
-        import r2_storage
+        from slidenotes import r2_storage
 
         res = await relay.submit(request(settings()))
         key = json.loads(res.body)["id"]

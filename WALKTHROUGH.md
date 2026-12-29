@@ -47,21 +47,23 @@ flowchart TD
 
 ```text
 yt-slide/
-├── app.py                   # Streamlit UI, capture pipeline, OCR, PDF/PPTX/DOCX export
-├── interface.py             # Shared masthead, source tabs, SVG artwork, footer
-├── instagram_post.py        # Public Instagram embed parser & exporter
-├── limits.py                # Process-wide BoundedSemaphore(1) concurrency guard
-├── job_settings.py          # Render relay URL (BASE) & strict payload validation
-├── remote_jobs.py           # Relay queue client, offline worker fallback, download UI
-├── owner_worker.py          # Outbound HTTPS worker claiming jobs from Render
-├── relay.py                 # Starlette single-instance temporary job queue (Render)
-├── r2_storage.py            # Optional Cloudflare R2 upload & URL validator
+├── app.py                   # Streamlit Cloud entry point, capture/OCR/export pipeline
 ├── Dockerfile               # Minimal relay container image (Python 3.13 slim)
 ├── .dockerignore            # Allowlist of files copied into Render Docker build
 ├── requirements.txt         # Python dependencies (Streamlit, OpenCV, python-docx, etc.)
 ├── packages.txt             # System packages on Streamlit Cloud (ffmpeg, tesseract)
 ├── package.json             # JS deps used to bundle docs/pdf.js and docs/ppt.js
 ├── .streamlit/config.toml   # Theme & 300 MB upload limit
+├── slidenotes/              # Core Python package
+│   ├── __init__.py
+│   ├── interface.py         # Shared masthead, source tabs, SVG artwork, footer
+│   ├── instagram_post.py    # Public Instagram embed parser & exporter
+│   ├── limits.py            # Process-wide BoundedSemaphore(1) concurrency guard
+│   ├── job_settings.py      # Render relay URL (BASE) & strict payload validation
+│   ├── remote_jobs.py       # Relay queue client, offline worker fallback, download UI
+│   ├── owner_worker.py      # Outbound HTTPS worker claiming jobs from Render
+│   ├── relay.py             # Starlette single-instance temporary job queue (Render)
+│   └── r2_storage.py        # Optional Cloudflare R2 upload & URL validator
 ├── assets/                  # UI styling and inline SVGs
 │   ├── style.css
 │   ├── logo.svg
@@ -226,7 +228,7 @@ python -m streamlit run app.py
 
 ### Deployment Checklist
 - **Streamlit Cloud:** Auto-deploys from `main` using `app.py`, `requirements.txt`, `packages.txt`, and `.streamlit/config.toml`. Set `SLIDENOTES_QUEUE = "1"` in Secrets to use the Windows worker.
-- **Render (optional relay):** Auto-deploys from `main` using `Dockerfile` and `.dockerignore` (must whitelist `relay.py`, `job_settings.py`, and `r2_storage.py`).
+- **Render (optional relay):** Auto-deploys from `main` using `Dockerfile` and `.dockerignore` (whitelists `slidenotes/__init__.py`, `slidenotes/relay.py`, `slidenotes/job_settings.py`, and `slidenotes/r2_storage.py`).
 - **GitHub Pages:** Enable **Settings → Pages → Deploy from a branch (`main` / `/docs`)**.
 
 ---

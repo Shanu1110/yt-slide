@@ -290,7 +290,7 @@ class TestSlides(unittest.TestCase):
 
     def test_storyboard_draft_fallback_on_403_and_offline_worker(self):
         from unittest.mock import MagicMock, patch
-        import remote_jobs
+        import slidenotes.remote_jobs as remote_jobs
         import yt_dlp
 
         img = np.full((180, 320, 3), 255, np.uint8)

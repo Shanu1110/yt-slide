@@ -16,8 +16,8 @@ from starlette.applications import Starlette
 from starlette.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
-from job_settings import validated
-from r2_storage import is_valid_video_url
+from slidenotes.job_settings import validated
+from slidenotes.r2_storage import is_valid_video_url
 
 TOKEN_HASH = "2a16da8e661a2d3ed207408fe3aa03476ff88a36103655f22415f7ab4fb22006"
 ROOT = Path(tempfile.mkdtemp(prefix="slidenotes-"))

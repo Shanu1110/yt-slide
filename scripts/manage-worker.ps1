@@ -21,7 +21,7 @@ if ($Action -eq "stop") {
 if ($Action -eq "start" -and !$running) {
     if (!(Test-Path -LiteralPath (Join-Path $state "token"))) { throw "This PC has no worker credential." }
     if (Test-Path -LiteralPath $marker) { Remove-Item -LiteralPath $marker }
-    $workerProcess = Start-Process -FilePath $python -WorkingDirectory $root -ArgumentList "-X","utf8","owner_worker.py" -WindowStyle Hidden -PassThru -RedirectStandardError (Join-Path $state "errors.log") -RedirectStandardOutput (Join-Path $state "output.log")
+    $workerProcess = Start-Process -FilePath $python -WorkingDirectory $root -ArgumentList "-X","utf8","-m","slidenotes.owner_worker" -WindowStyle Hidden -PassThru -RedirectStandardError (Join-Path $state "errors.log") -RedirectStandardOutput (Join-Path $state "output.log")
     $workerProcess.Id | Set-Content -LiteralPath $pidFile
     $running = $true
 }

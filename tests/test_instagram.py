@@ -3,7 +3,7 @@ import io
 import json
 from PIL import Image
 from pptx import Presentation
-from instagram_post import post_code, photo_urls, photo_exports, fetch
+from slidenotes.instagram_post import post_code, photo_urls, photo_exports, fetch
 
 
 class InstagramTests(unittest.TestCase):
@@ -49,27 +49,27 @@ class InstagramTests(unittest.TestCase):
             self.assertLessEqual(pic.top+pic.height,deck.slide_height)
 
     def test_multiple_posts(self):
-        from instagram_post import post_codes, read_posts
+        from slidenotes.instagram_post import post_codes, read_posts
         from unittest.mock import patch
         links = "https://instagram.com/p/ABCDE/?img_index=2\n\nhttps://www.instagram.com/p/FGHIJ/\nhttps://instagram.com/p/ABCDE/"
         codes = post_codes(links)
         self.assertEqual(codes, ("ABCDE", "FGHIJ", "ABCDE"))
-        with patch("instagram_post.read_post", side_effect=[([b"a",b"b"],1),([b"c"],0)]) as read:
+        with patch("slidenotes.instagram_post.read_post", side_effect=[([b"a",b"b"],1),([b"c"],0)]) as read:
             self.assertEqual(read_posts(codes, lambda *args: None), ([b"a",b"b",b"c",b"a",b"b"],2))
             self.assertEqual(read.call_count,2)
         with self.assertRaisesRegex(ValueError,"Line 5"):
             post_codes(links+"\nbad")
-        with patch("instagram_post.read_post",side_effect=[([b"a"],0),ValueError("unavailable")]):
+        with patch("slidenotes.instagram_post.read_post",side_effect=[([b"a"],0),ValueError("unavailable")]):
             with self.assertRaisesRegex(ValueError,"Post 2"):
                 read_posts(codes,lambda *args: None)
 
     def test_lossless_webp(self):
-        from instagram_post import read_post
+        from slidenotes.instagram_post import read_post
         from unittest.mock import patch
         buf = io.BytesIO()
         original=Image.new("RGB",(320,480),(125,81,7))
         original.save(buf,"WEBP",lossless=True)
-        with patch("instagram_post.fetch",side_effect=[b"html",buf.getvalue()]), patch("instagram_post.photo_urls",return_value=(["url"],0)):
+        with patch("slidenotes.instagram_post.fetch",side_effect=[b"html",buf.getvalue()]), patch("slidenotes.instagram_post.photo_urls",return_value=(["url"],0)):
             images,_=read_post("ABCDE",lambda *args:None)
         with Image.open(io.BytesIO(images[0])) as photo:
             self.assertEqual(photo.format,"PNG")

@@ -1,0 +1,1 @@
+"""SlideNotes application package."""

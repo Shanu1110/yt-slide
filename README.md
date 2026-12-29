@@ -30,35 +30,29 @@ Slide images are screenshots, not editable shapes. OCR text is exported into `sl
 
 ```text
 yt-slide/
-├── app.py                   # Streamlit entry point, capture/OCR/export pipeline
-├── interface.py             # Shared header, source tabs, and footer
-├── instagram_post.py        # Public Instagram embed parser & exporter
-├── limits.py                # Single-job concurrency semaphore
-├── job_settings.py          # Relay URL & strict job payload validation
-├── remote_jobs.py           # Hosted queue client & offline storyboard fallback
-├── owner_worker.py          # Outbound Windows/residential 720p worker
-├── relay.py                 # Optional Render Starlette job queue
-├── r2_storage.py            # Optional Cloudflare R2 offload (>128 MB videos)
-├── Dockerfile               # Relay container image (Render)
+├── app.py                   # Streamlit Cloud entry point & pipeline
+├── Dockerfile               # Render relay container image
+├── .dockerignore            # Docker allowlist for Render build
 ├── requirements.txt         # Python dependencies
 ├── packages.txt             # System packages (ffmpeg, tesseract)
+├── package.json             # JS deps used to bundle docs/pdf.js & ppt.js
+├── README.md                # Quick links & overview
+├── WALKTHROUGH.md           # Full architecture & technical walkthrough
 ├── .streamlit/config.toml   # Streamlit theme & upload limits
-├── assets/                  # UI stylesheet and inline SVG artwork
-│   ├── style.css
-│   ├── logo.svg
-│   └── notes.svg
+├── slidenotes/              # Core Python package
+│   ├── __init__.py
+│   ├── interface.py         # Shared header, source tabs, and footer
+│   ├── instagram_post.py    # Public Instagram embed parser & exporter
+│   ├── limits.py            # Single-job concurrency semaphore
+│   ├── job_settings.py      # Relay URL & strict job payload validation
+│   ├── remote_jobs.py       # Hosted queue client & offline fallback
+│   ├── owner_worker.py      # Outbound Windows/residential 720p worker
+│   ├── relay.py             # Optional Render Starlette job queue
+│   └── r2_storage.py        # Optional Cloudflare R2 offload (>128 MB videos)
+├── assets/                  # UI stylesheet and inline SVGs
 ├── docs/                    # GitHub Pages client-side Browser Capture app
-│   ├── index.html
-│   ├── capture.js
-│   ├── pdf.js / ppt.js
-│   └── PDF-LICENSE.txt / PPT-LICENSE.txt
-├── scripts/                 # Windows worker management helpers
-│   ├── manage-worker.ps1
-│   └── setup-autostart.ps1
+├── scripts/                 # Windows worker & auto-start helpers
 └── tests/                   # Unit & Streamlit AppTest suite
-    ├── test_app.py
-    ├── test_instagram.py
-    └── test_relay.py
 ```
 
 ---
@@ -76,7 +70,7 @@ yt-slide/
 ## Default Streamlit-only vs. optional Render queue
 
 - **Default (`SLIDENOTES_QUEUE=0`):** Everything runs directly inside Streamlit (no Render or worker needed).
-- **Optional Render queue (`SLIDENOTES_QUEUE=1`):** Routes YouTube links through [relay.py](relay.py) to your Windows `owner_worker.py` (uses a residential IP to avoid YouTube `403` blocks on cloud servers).
+- **Optional Render queue (`SLIDENOTES_QUEUE=1`):** Routes YouTube links through [slidenotes/relay.py](slidenotes/relay.py) to your Windows `owner_worker.py` (uses a residential IP to avoid YouTube `403` blocks on cloud servers).
   - Queue accepts up to 4 active jobs and 8 submissions per rolling hour; links expire after 1 hour or a restart.
   - If the worker is offline, Streamlit automatically falls back to the storyboard draft + Browser Capture handoff.
   - On hosted containers (`HOSTED=1`), OCR defaults to 2 concurrent workers (override with `SLIDENOTES_OCR_WORKERS`).

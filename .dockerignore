@@ -1,10 +1,11 @@
 *
 !app.py
-!limits.py
 !requirements.txt
 !.streamlit/
 !.streamlit/config.toml
 !Dockerfile
-!relay.py
-!job_settings.py
-!r2_storage.py
+!slidenotes/
+!slidenotes/__init__.py
+!slidenotes/relay.py
+!slidenotes/job_settings.py
+!slidenotes/r2_storage.py

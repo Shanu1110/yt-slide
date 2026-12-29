@@ -2,7 +2,7 @@ import re
 import time
 import streamlit as st
 import requests
-from job_settings import BASE, validated
+from slidenotes.job_settings import BASE, validated
 
 
 def _run_storyboard_fallback(url, options, job):
