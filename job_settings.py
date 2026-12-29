@@ -23,4 +23,9 @@ def validated(data):
     if type(value) is not str or len(value)>80:
         raise ValueError()
     result["presenter_location"]=value
+    for name in ("fast_storyboard","export_docx","include_video"):
+        if name in data:
+            if type(data[name]) is not bool:
+                raise ValueError()
+            result[name] = data[name]
     return result

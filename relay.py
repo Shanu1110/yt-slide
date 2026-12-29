@@ -17,6 +17,7 @@ from starlette.responses import FileResponse, JSONResponse, RedirectResponse, Re
 from starlette.routing import Route
 
 from job_settings import validated
+from r2_storage import is_valid_video_url
 
 TOKEN_HASH = "2a16da8e661a2d3ed207408fe3aa03476ff88a36103655f22415f7ab4fb22006"
 ROOT = Path(tempfile.mkdtemp(prefix="slidenotes-"))
@@ -87,8 +88,10 @@ async def status(request):
     if request.method == "DELETE":
         job.update(state="cancelled",updated=now())
         return Response(status_code=204)
-    return JSONResponse({k:job.get(k) for k in ("state","message","progress","files")},
-                        headers={"Cache-Control":"no-store"})
+    payload = {k:job.get(k) for k in ("state","message","progress","files")}
+    if job.get("video_url"):
+        payload["video_url"] = job["video_url"]
+    return JSONResponse(payload, headers={"Cache-Control":"no-store"})
 
 
 async def claim(request):
@@ -122,7 +125,7 @@ async def update(request):
         return Response(status_code=410)
     name = request.path_params.get("name")
     if name:
-        if not re.fullmatch(r"part-[0-9]{3}\.(pdf|pptx)",name):
+        if not re.fullmatch(r"(part-[0-9]{3}\.(pdf|pptx)|slides\.docx|video\.(mp4|webm))",name):
             return Response(status_code=400)
         dst = ROOT / key / name
         tmp = dst.with_suffix(".partial-"+secrets.token_hex(6))
@@ -143,8 +146,14 @@ async def update(request):
         state = data.get("state","running")
         if state not in ("running","complete","error"):
             return Response(status_code=400)
-        job.update(state=state, updated=now(), message=str(data.get("message",""))[:200],
-                   progress=data.get("progress"))
+        video_url = data.get("video_url")
+        if video_url is not None and not is_valid_video_url(video_url):
+            return Response(status_code=400)
+        updates = dict(state=state, updated=now(), message=str(data.get("message",""))[:200],
+                       progress=data.get("progress"))
+        if video_url is not None:
+            updates["video_url"] = video_url
+        job.update(**updates)
     return Response(status_code=204)
 
 

@@ -5,6 +5,7 @@ Pillow
 pytesseract
 yt-dlp[default]
 python-pptx
+python-docx
 reportlab
 nodejs-wheel>=24,<25
 requests>=2.32,<3

@@ -20,6 +20,97 @@ class TestSlides(unittest.TestCase):
         self.assertEqual(ui.radio(key="modes").value, "Unique slides")
         trim = next(c for c in ui.checkbox if c.label == "Trim black letterbox borders")
         self.assertFalse(trim.value)
+        docx_box = next(c for c in ui.checkbox if c.label == "Include Word file (.docx) with slide text")
+        self.assertTrue(docx_box.value)
+        video_box = next(c for c in ui.checkbox if c.label == "Also download video (MP4)")
+        self.assertFalse(video_box.value)
+        fast_box = next(c for c in ui.checkbox if c.label == "Fast mode (storyboard → 720p capture)")
+        self.assertTrue(fast_box.value)
+
+    def test_docx_export_and_parallel_ocr(self):
+        from docx import Document
+
+        with tempfile.TemporaryDirectory() as root:
+            paths = []
+            for label in ("SLIDE ALPHA", "SLIDE BETA"):
+                img = np.full((240, 640, 3), 255, np.uint8)
+                cv2.putText(img, label, (40, 140), cv2.FONT_HERSHEY_SIMPLEX, 2.0, (0, 0, 0), 4)
+                p = Path(root) / f"{label.replace(' ', '_')}.jpg"
+                cv2.imwrite(str(p), img)
+                paths.append(p)
+            texts = app.extract_ocr_parallel(paths)
+            self.assertEqual(len(texts), 2)
+            self.assertIn("ALPHA", texts[0].upper())
+            self.assertIn("BETA", texts[1].upper())
+
+            slide_rows = [(0.0, paths[0], texts[0]), (12.5, paths[1], "")]
+            raw_docx = app.create_docx(slide_rows, source_url="https://youtu.be/-8gXWpRjVY8")
+            doc = Document(io.BytesIO(raw_docx))
+            joined = "\n".join(p.text for p in doc.paragraphs)
+            self.assertIn("Slide 1 — 00:00", joined)
+            self.assertIn("Slide 2 — 00:12.5", joined)
+            self.assertIn("ALPHA", joined.upper())
+            self.assertIn("No readable text detected", joined)
+            rel_targets = [r._target for r in doc.part.rels.values() if r.reltype.endswith("/hyperlink")]
+            self.assertTrue(any("&t=12s" in t for t in rel_targets))
+
+    def test_storyboard_slicing_and_format_selection(self):
+        sheet = np.zeros((200, 320, 3), np.uint8)
+        colors = [(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0)]
+        for idx, color in enumerate(colors):
+            r, c = divmod(idx, 2)
+            sheet[r * 100:(r + 1) * 100, c * 160:(c + 1) * 160] = color
+        ok, buf = cv2.imencode(".jpg", sheet)
+        self.assertTrue(ok)
+        tiles = app.slice_storyboard_sheet(buf.tobytes(), 2, 2, start_time=10.0, duration=20.0)
+        self.assertEqual([t for t, _ in tiles], [10.0, 15.0, 20.0, 25.0])
+        self.assertTrue(all(img.shape == (100, 160, 3) for _, img in tiles))
+
+        info = {
+            "formats": [
+                {"format_note": "storyboard", "ext": "mhtml", "width": 80, "height": 45,
+                 "rows": 5, "columns": 5, "fragments": [{"url": "https://i.ytimg.com/s1", "duration": 10}]},
+                {"format_note": "storyboard", "ext": "mhtml", "width": 160, "height": 90,
+                 "rows": 5, "columns": 5, "fragments": [{"url": "https://i.ytimg.com/s2", "duration": 10}]},
+                {"height": 720, "ext": "webm", "vcodec": "vp9", "protocol": "https",
+                 "url": "https://example.com/720.webm", "tbr": 900},
+                {"height": 720, "ext": "mp4", "vcodec": "avc1.4d401f", "protocol": "https",
+                 "url": "https://example.com/720.mp4", "tbr": 800},
+            ]
+        }
+        sb, stream = app._best_storyboard_and_stream(info)
+        self.assertEqual(sb["width"], 160)
+        self.assertEqual(stream["ext"], "mp4")
+
+    def test_upload_with_docx(self):
+        from docx import Document
+
+        with tempfile.TemporaryDirectory() as folder:
+            video = Path(folder) / "demo.mp4"
+            writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"mp4v"), 10, (640, 360))
+            for i in range(40):
+                frame = np.full((360, 640, 3), 255, np.uint8)
+                cv2.putText(frame, "CHAPTER ONE" if i < 20 else "SUMMARY", (50, 160), 0, 2, (0, 0, 0), 4)
+                writer.write(frame)
+            writer.release()
+            options = dict(
+                upload=io.BytesIO(video.read_bytes()),
+                frame_interval=0.5, filter_faces=False, trim_borders=False,
+                enable_perspective=False, ignore_presenter=False, presenter_location="none",
+                sensitivity=5, deduplicate=True, pre_change_seconds=0.5,
+                extract_ocr=False, export_docx=True, include_video=False, fast_storyboard=False,
+            )
+            job = dict(lock=threading.Lock(), cancel_event=threading.Event())
+            app._process_video_job("upload:docx-test", options, job)
+            self.assertEqual(job["status"], "complete", job["message"])
+            result = job["result"]
+            self.addCleanup(result["exports"].cleanup)
+            self.assertIsNotNone(result["docx"])
+            self.assertTrue(result["docx"].is_file())
+            doc = Document(str(result["docx"]))
+            text = "\n".join(p.text for p in doc.paragraphs).upper()
+            self.assertIn("CHAPTER", text)
+            self.assertIn("SUMMARY", text)
 
     def test_upload(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -131,3 +222,34 @@ class TestSlides(unittest.TestCase):
                 stop=threading.Event()
                 stop.set()
                 app.detect_slide_changes(frames,cancel_event=stop)
+
+    def test_video_format_prefers_h264_with_audio(self):
+        with_audio = app._video_download_format(True)
+        self.assertIn("vcodec^=avc1", with_audio)
+        self.assertIn("bestaudio", with_audio)
+        self.assertLess(with_audio.index("vcodec^=avc1"), with_audio.index("best[ext=mp4]"))
+        video_only = app._video_download_format(False)
+        self.assertNotIn("bestaudio", video_only)
+
+    def test_gemini_ocr_and_fallback(self):
+        from unittest.mock import MagicMock, patch
+        import os
+
+        with tempfile.TemporaryDirectory() as root:
+            img = np.full((180, 480, 3), 255, np.uint8)
+            cv2.putText(img, "FALLBACK", (30, 110), cv2.FONT_HERSHEY_SIMPLEX, 2.0, (0, 0, 0), 4)
+            p = Path(root) / "slide.jpg"
+            cv2.imwrite(str(p), img)
+
+            mock_resp = MagicMock()
+            mock_resp.json.return_value = {
+                "candidates": [{"content": {"parts": [{"text": "ΔABC with ∠A = 60°"}]}}]
+            }
+            with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}, clear=False):
+                with patch.object(app.requests, "post", return_value=mock_resp) as post:
+                    texts = app.extract_ocr_parallel([p])
+                    self.assertEqual(texts, ["ΔABC with ∠A = 60°"])
+                    self.assertEqual(post.call_args.kwargs["headers"]["x-goog-api-key"], "test-key")
+                with patch.object(app.requests, "post", side_effect=RuntimeError("boom")):
+                    texts = app.extract_ocr_parallel([p])
+                    self.assertIn("FALLBACK", texts[0].upper())

@@ -28,11 +28,19 @@ Install Python 3.13, FFmpeg including ffprobe, Node.js 24 and Tesseract English.
 
 ~~~sh
 python -m pip install -r requirements.txt
-python -m unittest test_app test_relay
+python -m unittest test_app test_relay test_instagram
 python -m streamlit run app.py
 ~~~
 
 For independent development set SLIDENOTES_QUEUE=0. Linux defaults to the hosted queue and Windows defaults to direct local processing. A fork should configure its own BASE in job_settings.py and its own authentication verifier before enabling a public queue. The root Dockerfile deploys only the relay. The Streamlit entry point is app.py.
+
+## Fast extraction, Word notes, and video downloads
+
+- **Fast mode (storyboard → 720p capture):** On YouTube **Unique slides** runs (when video download is off), SlideNotes scans YouTube's storyboard sprite sheets first and fetches only candidate slide timestamps at 720p via FFmpeg. If a storyboard or direct stream is unavailable or seeking fails, it falls back automatically to the full 720p download path.
+- **Word export (`slides.docx`):** Exports one editable Word document containing extracted text from every unique slide with timestamps and clickable YouTube links. Uses parallel Tesseract OCR locally by default.
+- **Optional better OCR for math & handwriting:** Set `GEMINI_API_KEY` (and optionally `GEMINI_OCR_MODEL`, default `gemini-2.0-flash`) on the processing host to transcribe slides via Gemini Vision REST API, with automatic per-slide fallback to Tesseract on errors.
+- **Optional video download (`MP4`):** Prefers H.264 (`avc1`) 720p MP4 with M4A audio for player compatibility. On the hosted relay, videos up to 128 MB transfer directly through Render.
+- **Optional large-video offload (> 128 MB):** Install `boto3` on the worker host and set `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, and `R2_BUCKET` to upload larger videos directly to Cloudflare R2 and return a 1-hour presigned download link.
 
 ## Capture settings
 

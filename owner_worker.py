@@ -11,6 +11,7 @@ import requests
 os.environ["HOSTED"] = "1"
 from app import _process_video_job
 from job_settings import BASE, validated
+from r2_storage import r2_configured, upload_large_video
 
 ROOT = Path(__file__).resolve().parent / ".worker"
 SESSION = requests.Session()
@@ -45,8 +46,11 @@ def work(ticket):
     path = "/work/" + key
     job = dict(lock=threading.Lock(),cancel_event=threading.Event(),status="running",
                stage="starting",message="",progress=None,result=None)
-    def report(message, progress=None, state="running"):
-        call("POST",path,json=dict(state=state,message=message,progress=progress))
+    def report(message, progress=None, state="running", video_url=None):
+        payload = dict(state=state, message=message, progress=progress)
+        if video_url:
+            payload["video_url"] = video_url
+        call("POST", path, json=payload)
 
     expire()
     if _recent.get("signature") == signature:
@@ -86,27 +90,66 @@ def work(ticket):
             report(job["message"],state="error")
             return
         result=job["result"]
+        total_uploads = len(result["parts"]) * 2
+        docx_file = result.get("docx")
+        video_file = result.get("video")
+        if docx_file and docx_file.is_file():
+            total_uploads += 1
+        video_note = ""
+        video_url = None
+        upload_video = None
+        if video_file and video_file.is_file():
+            if video_file.stat().st_size <= 128 * 1024**2:
+                upload_video = video_file
+                total_uploads += 1
+            elif r2_configured():
+                try:
+                    report(f"Uploading large video ({video_file.stat().st_size / 1024**2:.1f} MB) to R2", 0.9)
+                    video_url = upload_large_video(video_file, key)
+                except Exception as r2_err:
+                    logging.warning("R2 upload failed: %s", type(r2_err).__name__)
+                    video_note = " · Large video upload failed"
+            else:
+                video_note = " · Video exceeded 128 MB hosted limit"
+        uploaded = 0
+
+        def upload_file(local_path, remote_name):
+            nonlocal uploaded
+            for attempt in range(3):
+                try:
+                    with local_path.open("rb") as stream:
+                        call("PUT", path + "/" + remote_name, data=stream)
+                    break
+                except (requests.RequestException, RuntimeError):
+                    if attempt == 2:
+                        raise
+                    time.sleep(3)
+            uploaded += 1
+            return uploaded / max(1, total_uploads)
+
         for number,(_,_,ppt,pdf) in enumerate(result["parts"],1):
-            report(f"Sending part {number} of {len(result['parts'])}",(number-1)/len(result["parts"]))
+            report(f"Sending part {number} of {len(result['parts'])}", uploaded / max(1, total_uploads))
             for file in (ppt,pdf):
-                for attempt in range(3):
-                    try:
-                        with file.open("rb") as stream:
-                            call("PUT",path+f"/part-{number:03d}"+file.suffix,data=stream)
-                        break
-                    except (requests.RequestException,RuntimeError):
-                        if attempt==2:
-                            raise
-                        time.sleep(3)
-        report(job["message"],1,"complete")
-        logging.info("Completed %s",job["message"])
+                upload_file(file, f"part-{number:03d}"+file.suffix)
+        cached_extras = []
+        if docx_file and docx_file.is_file() and docx_file.stat().st_size <= 128 * 1024**2:
+            report("Sending Word text notes", uploaded / max(1, total_uploads))
+            upload_file(docx_file, "slides.docx")
+            cached_extras.append(("slides.docx", docx_file))
+        if upload_video is not None:
+            report(f"Sending video ({upload_video.stat().st_size / 1024**2:.1f} MB)", uploaded / max(1, total_uploads))
+            upload_file(upload_video, "video" + upload_video.suffix)
+        final_message = job["message"] + video_note
+        report(final_message, 1, "complete", video_url=video_url)
+        logging.info("Completed %s",final_message)
         logging.info("Stage seconds %s",result["timings"])
         if len(result["parts"]) == 1:
             ppt, pdf = result["parts"][0][2:]
-            if ppt.stat().st_size + pdf.stat().st_size <= 32 * 1024**2:
+            cache_items = [("part-001"+p.suffix, p) for p in (ppt, pdf)] + cached_extras
+            if sum(p.stat().st_size for _, p in cache_items) <= 32 * 1024**2:
                 _recent.update(signature=signature, until=time.monotonic()+900,
-                               message=job["message"],
-                               files=[("part-001"+p.suffix,p.read_bytes()) for p in (ppt,pdf)])
+                               message=final_message,
+                               files=[(name, p.read_bytes()) for name, p in cache_items])
     except InterruptedError:
         logging.info("Job cancelled")
     except Exception as error:
