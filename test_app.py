@@ -98,3 +98,21 @@ class TestSlides(unittest.TestCase):
             _,pairs=app.export_parts(entries*26,Path(root),False,job,single=True)
             self.assertEqual(len(pairs),1)
             self.assertEqual(len(Presentation(str(pairs[0][2])).slides),104)
+
+    def test_parallel_comparison_preserves_order_and_scores(self):
+        from unittest.mock import patch
+        rng=np.random.default_rng(42)
+        for width in (638,640):
+            a,b=rng.integers(0,256,(2,360,width,3),dtype=np.uint8)
+            mask=app.build_presenter_mask([], "Bottom-Right")
+            diff=cv2.absdiff(app._small_gray(a),app._small_gray(b))
+            diff[mask>0]=0
+            self.assertEqual(app.frame_change_score(a,b,mask),
+                             cv2.mean(diff)[0]/255+3.5*float(np.mean(diff>18)))
+        frames=[(i/2,img) for i,img in enumerate([a]*8+[b]*6+[a]*10+[b]*2)]
+        with patch.object(app,"FRAME_WORKERS",4):
+            self.assertEqual([t for t,_ in app.detect_slide_changes(frames,pre_change_seconds=.5)],[3.5,6.5])
+            with self.assertRaises(app.ProcessingCancelled):
+                stop=threading.Event()
+                stop.set()
+                app.detect_slide_changes(frames,cancel_event=stop)

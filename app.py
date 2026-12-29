@@ -1,5 +1,7 @@
 import io, hashlib, logging, math, os, shutil, subprocess, tempfile, threading, time
 from pathlib import Path
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlparse
 import cv2
 import numpy as np
@@ -26,6 +28,22 @@ SLIDES_PER_PART = 100
 MAX_HOURS = 6 if HOSTED else 12
 RESERVE = 512 * 1024**2
 cv2.setNumThreads(2)
+FRAME_WORKERS = min(4, max(1, (os.cpu_count() or 2) // 2))
+
+
+def ordered_frames(fn, indexes, cancel_event=None):
+    """Overlap image reads and OpenCV work with a bounded, ordered queue."""
+    pending = deque()
+    with ThreadPoolExecutor(max_workers=FRAME_WORKERS) as pool:
+        for index in indexes:
+            _check_cancelled(cancel_event)
+            pending.append(pool.submit(fn, index))
+            if len(pending) >= 2 * FRAME_WORKERS:
+                yield pending.popleft().result()
+        while pending:
+            _check_cancelled(cancel_event)
+            yield pending.popleft().result()
+
 
 
 def plan_scan(total, start, end, requested_interval, free_bytes):
@@ -206,7 +224,7 @@ def extract_frames(
         "-hide_banner",
         "-loglevel",
         "error",
-        "-protocol_whitelist", "file", "-f", "matroska" if str(video_path).endswith(".webm") else "mov", "-threads", "2",
+        "-protocol_whitelist", "file", "-f", "matroska" if str(video_path).endswith(".webm") else "mov", "-threads", str(FRAME_WORKERS),
         "-ss", str(start_seconds),
         "-i",
         video_path,
@@ -275,11 +293,17 @@ def extract_frames(
     ]
     return FrameCollection(entries)
 
+_face_local = threading.local()
+
+
 def is_full_screen_face(frame):
-    if FACE_CASCADE is None:
+    # CascadeClassifier keeps mutable scratch buffers. Never share it across workers.
+    if not hasattr(_face_local, "detector"):
+        _face_local.detector = load_face_cascade()
+    if _face_local.detector is None:
         return False
     gray = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (320, 180))
-    return len(FACE_CASCADE.detectMultiScale(gray, 1.12, 6, minSize=(78, 78))) > 0
+    return len(_face_local.detector.detectMultiScale(gray, 1.12, 6, minSize=(78, 78))) > 0
 
 def detect_slide_crop(frame, trim_borders=True, enable_perspective=False):
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
@@ -391,18 +415,21 @@ def frame_change_score(previous, current, presenter_mask=None):
     Operates at 640x360 resolution with optional presenter masking to eliminate presenter
     talking motion while picking up even single lines of text, bullets, or diagram updates.
     """
-    comparison_size = (640, 360)
-    previous_gray = cv2.cvtColor(previous, cv2.COLOR_BGR2GRAY)
-    current_gray = cv2.cvtColor(current, cv2.COLOR_BGR2GRAY)
-    previous_small = cv2.resize(previous_gray, comparison_size)
-    current_small = cv2.resize(current_gray, comparison_size)
+    return _change(_small_gray(previous), _small_gray(current), presenter_mask)
+
+
+def _small_gray(frame):
+    return cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (640, 360))
+
+
+def _change(previous_small, current_small, presenter_mask):
     difference = cv2.absdiff(previous_small, current_small)
 
     if presenter_mask is not None and np.any(presenter_mask):
         difference[presenter_mask > 0] = 0
 
     mad = float(cv2.mean(difference)[0]) / 255.0
-    sig_pixels = float(np.mean(difference > 18))
+    sig_pixels = cv2.countNonZero(cv2.compare(difference, 18, cv2.CMP_GT)) / difference.size
     return mad + 3.5 * sig_pixels
 
 
@@ -434,39 +461,46 @@ def detect_slide_changes(
     previous_capture = None
     seen = set()
 
+    # Most captures are within two seconds of the current sample.
+    recent = {}
+    def prepare(i):
+        timestamp, frame = frames[i]
+        return timestamp, frame, _small_gray(frame)
+
     def capture(index):
         nonlocal previous_capture
-        timestamp, frame = frames[index]
+        timestamp, frame, gray = recent[index] if index in recent else prepare(index)
         if is_near_black_frame(frame):
             return
         if deduplicate:
-            small = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (640, 360))
+            small = gray.copy()
             if presenter_mask is not None:
                 small[presenter_mask > 0] = 0
             fingerprint = hashlib.sha256(small).digest()
             if fingerprint in seen:
                 return
             seen.add(fingerprint)
-            if previous_capture is not None and are_slides_duplicate(previous_capture, frame, presenter_mask, .0015):
+            if previous_capture is not None and _change(previous_capture, gray, presenter_mask) < .0015:
                 return
-        previous_capture = frame
+        previous_capture = gray
         selected.append(index)
 
     start = 0
     times = []
     previous = anchor = None
     last_capture = -float("inf")
-    for i in range(len(frames)):
-        _check_cancelled(cancel_event)
-        t, current = frames[i]
+    for i, prepared in enumerate(ordered_frames(prepare, range(len(frames)), cancel_event)):
+        t, frame, current = prepared
+        recent[i] = prepared
+        recent.pop(i-6, None)
         times.append(t)
         if previous is None:
             anchor = previous = current
             continue
-        delta = frame_change_score(previous, current, presenter_mask)
+        delta = _change(previous, current, presenter_mask)
         changed = delta >= threshold
         if not changed and t - times[start] >= 5:
-            changed = frame_change_score(anchor, current, presenter_mask) >= threshold * 2
+            changed = _change(anchor, current, presenter_mask) >= threshold * 2
         if changed:
             # Two matching samples indicate a pause. Skip isolated transition frames.
             if i - start >= 2 or start == 0:
@@ -528,8 +562,8 @@ def completed_slides(frames, presenter_mask=None, cancel_event=None):
 
     prev = detail(0) & ~common
     start = 0
-    for i in range(1, len(frames)):
-        current = detail(i) & ~common
+    for i, ink in enumerate(ordered_frames(detail, range(1, len(frames)), cancel_event), 1):
+        current = ink & ~common
         loss, gain = changes(prev, current)
         if loss > .50 and gain > .18 and prev.sum() > 100 and current.sum() > 100:
             keep(i-1, prev)
@@ -763,11 +797,11 @@ def _process_video_job(url, options, job):
             processed_dir.mkdir()
             candidate_entries = []
             total_frames = len(frames)
-            for index in range(total_frames):
+            def process_frame(index):
                 _check_cancelled(job["cancel_event"])
                 timestamp, frame = frames[index]
                 if options["filter_faces"] and is_full_screen_face(frame):
-                    continue
+                    return None
                 processed_frame, _ = detect_slide_crop(
                     frame,
                     trim_borders=options["trim_borders"],
@@ -780,8 +814,13 @@ def _process_video_job(url, options, job):
                     [cv2.IMWRITE_JPEG_QUALITY, 92],
                 ):
                     raise RuntimeError(f"Could not save processed frame {processed_path}.")
-                candidate_entries.append((timestamp, processed_path))
                 Path(frames.entries[index][1]).unlink(missing_ok=True)
+                return timestamp, processed_path
+
+            prepared = ordered_frames(process_frame, range(total_frames), job["cancel_event"])
+            for index, entry in enumerate(prepared):
+                if entry is not None:
+                    candidate_entries.append(entry)
                 if index % 20 == 0 or index == total_frames - 1:
                     _update_job(
                         job,
