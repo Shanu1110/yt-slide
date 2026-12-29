@@ -37,3 +37,7 @@ For independent development set SLIDENOTES_QUEUE=0. Linux defaults to the hosted
 ## Capture settings
 
 Start with half-second sampling and a half-second lead. A pause of two samples generally produces a capture. Continuous changes get checkpoints every ten seconds. The app widens the sampling interval on long recordings to fit temporary storage. Lower sensitivity for cursor movement or noise. A webcam mask ignores edits in that region too. Short flashes and content hidden by speakers can be missed. The image dimensions may shrink slightly when black borders are trimmed.
+
+## Instagram photos
+
+Choose Instagram post and paste a public instagram.com/p/ link. SlideNotes reads the public embed and preserves each photo in post order, including repeated photos. Videos are skipped. The PDF fits each page to its photo. PowerPoint fits all photos without cropping. Access depends on Instagram allowing public embeds. This feature does not use account credentials. The service limits each post to 20 photos and 60 MB total.

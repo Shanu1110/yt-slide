@@ -21,6 +21,7 @@ import re
 from urllib.parse import parse_qs
 from limits import JOB_SEMAPHORE
 from remote_jobs import remote_job, show_downloads
+from instagram_post import render_instagram
 
 HOSTED = os.getenv("HOSTED", "1") == "1"
 MAX_DOWNLOAD_BYTES = (2 if HOSTED else 20) * 1024**3
@@ -916,8 +917,11 @@ def main():
 
     st.set_page_config(page_title="SlideNotes", page_icon="📖", layout="centered")
     st.title("SlideNotes")
-    st.write("Turn a tutorial into a PowerPoint deck and a PDF for offline study.")
-    source = st.radio("Video source", ["YouTube link", "Upload MP4"], horizontal=True)
+    st.write("Save a tutorial or Instagram photo post as a PDF and PowerPoint.")
+    source = st.radio("Source", ["YouTube link", "Instagram post", "Upload MP4"], horizontal=True)
+    if source == "Instagram post":
+        render_instagram(st)
+        return
     upload = None
     if source == "Upload MP4":
         upload = st.file_uploader("Choose a recording", type=["mp4"])
