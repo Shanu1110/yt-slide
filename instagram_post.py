@@ -106,11 +106,13 @@ def read_post(code, progress):
         with Image.open(io.BytesIO(raw)) as image:
             if image.width*image.height > 20000000 or image.format not in ("JPEG","PNG","WEBP"):
                 raise ValueError("Unsupported photo size or format.")
-            if image.format == "JPEG" and image.getexif().get(274,1) == 1:
+            if image.format in ("JPEG", "PNG") and image.getexif().get(274,1) == 1:
                 image.load()
             else:
                 stream = io.BytesIO()
-                ImageOps.exif_transpose(image).convert("RGB").save(stream,"JPEG",quality=95)
+                oriented = ImageOps.exif_transpose(image)
+                mode = "RGBA" if "A" in oriented.getbands() else "RGB"
+                oriented.convert(mode).save(stream, "PNG")
                 raw = stream.getvalue()
         remaining -= len(raw)
         if remaining < 0:
@@ -134,7 +136,7 @@ def photo_exports(images):
     for raw, (w,h) in zip(images,sizes):
         factor = 792/max(w,h)
         pdf.setPageSize((w*factor,h*factor))
-        pdf.drawImage(ImageReader(io.BytesIO(raw)),0,0,w*factor,h*factor)
+        pdf.drawImage(ImageReader(io.BytesIO(raw)),0,0,w*factor,h*factor,mask="auto")
         pdf.showPage()
         slide = deck.slides.add_slide(deck.slide_layouts[6])
         scale = min(deck.slide_width/w,deck.slide_height/h)
@@ -147,44 +149,95 @@ def photo_exports(images):
     return output.getvalue(),ppt.getvalue()
 
 
+MAX_POSTS = 10
+MAX_BATCH_BYTES = 100 * 1024**2
+
+
+def post_codes(text):
+    codes = []
+    for line, value in enumerate(text.splitlines(), 1):
+        if not value.strip():
+            continue
+        try:
+            codes.append(post_code(value))
+        except ValueError as exc:
+            raise ValueError(f"Line {line}: {exc}") from exc
+    if len(codes) > MAX_POSTS:
+        raise ValueError(f"Please enter up to {MAX_POSTS} posts per export.")
+    return tuple(codes)
+
+
+def read_posts(codes, progress):
+    images, skipped, size = [], 0, 0
+    cache = {}
+    for index, code in enumerate(codes, 1):
+        def update(i, total):
+            progress(index, len(codes), i, total)
+        update(0, 0)
+        if code not in cache:
+            try:
+                cache[code] = read_post(code, update)
+            except (json.JSONDecodeError, KeyError, TypeError, requests.RequestException,
+                    OSError, Image.DecompressionBombError) as exc:
+                raise ValueError(f"Post {index}: Instagram did not return all photos.") from exc
+            except ValueError as exc:
+                raise ValueError(f"Post {index}: {exc}") from exc
+        photos, videos = cache[code]
+        size += sum(map(len, photos))
+        if size > MAX_BATCH_BYTES:
+            raise ValueError(f"Post {index} takes the batch over 100 MB. Use fewer links to preserve image quality.")
+        images.extend(photos)
+        skipped += videos
+    return images, skipped
+
+
 def render_instagram(st):
-    link = st.text_input("Instagram post link",placeholder="https://www.instagram.com/p/…").strip()
-    st.caption("Public photo posts only. All photos stay in order, one per page or slide. Videos are skipped. Only use posts you have permission to save.")
-    if not link:
-        st.button("Create PDF and PowerPoint", disabled=True, width="stretch")
-        return
+    links = st.text_area(
+        "Instagram post links",
+        height=135,
+        placeholder="https://www.instagram.com/p/…\nhttps://www.instagram.com/p/…",
+        help="Paste one public post per line. Repeated links repeat their photos.",
+    )
+    st.caption("One link per line · Up to 10 posts and 100 MB combined. Photos follow the link order and each carousel’s original order. Videos are skipped.")
+    st.caption("Only use public posts you have permission to save.")
     try:
-        code = post_code(link)
+        codes = post_codes(links)
     except ValueError as exc:
         st.warning(str(exc))
         return
-    if st.button("Create PDF and PowerPoint",type="primary",width="stretch"):
-        st.session_state.pop("ig_result",None)
-        bar = st.progress(0,text="Reading the public post…")
+    if codes:
+        st.write(f"{len(codes)} post{'s' if len(codes) != 1 else ''} selected")
+    if st.button("Create PDF and PowerPoint", disabled=not codes, type="primary", width="stretch"):
+        st.session_state.pop("ig_result", None)
+        bar = st.progress(0, text="Reading posts…")
         try:
-            def progress(i,total):
-                bar.progress(i/(total+1),text=f"Reading photo {i+1} of {total}")
-            images, skipped = read_post(code,progress)
-            bar.progress(.95,text="Creating both files…")
-            pdf,ppt = photo_exports(images)
-            st.session_state.ig_result = code,len(images),skipped,pdf,ppt
-        except (json.JSONDecodeError,KeyError,TypeError,requests.RequestException,OSError,Image.DecompressionBombError):
-            st.error("Instagram did not return all the photos. No partial files were created.")
+            def progress(index, posts, i, total):
+                fraction = i / total if total else 0
+                label = f"Post {index} of {posts}"
+                if total:
+                    label += f" · Photo {i+1} of {total}"
+                bar.progress(.94 * (index-1+fraction) / posts, text=label)
+            images, skipped = read_posts(codes, progress)
+            bar.progress(.95, text="Creating both files…")
+            pdf, ppt = photo_exports(images)
+            st.session_state.ig_result = codes, len(images), skipped, pdf, ppt
         except ValueError as exc:
-            st.error(str(exc))
+            st.error(f"{exc} No partial files were created.")
         finally:
             bar.empty()
     result = st.session_state.get("ig_result")
-    if result and result[0]==code:
-        _,count,skipped,pdf,ppt = result
-        st.success(f"{count} photo{'s' if count!=1 else ''} · 1 PDF · 1 PowerPoint")
+    if result and result[0] == codes:
+        _, count, skipped, pdf, ppt = result
+        name = codes[0] if len(codes) == 1 else f"combined-{len(codes)}-posts"
+        st.success(f"{count} photo{'s' if count != 1 else ''} · 1 PDF · 1 PowerPoint")
         if skipped:
             st.caption(f"Video items skipped: {skipped}")
-        a,b=st.columns(2)
-        a.download_button("Download PDF",pdf,f"Instagram-{code}.pdf","application/pdf",on_click="ignore",width="stretch")
-        b.download_button("Download PowerPoint",ppt,f"Instagram-{code}.pptx",
+        a, b = st.columns(2)
+        a.download_button("Download PDF", pdf, f"Instagram-{name}.pdf", "application/pdf",
+                          on_click="ignore", width="stretch")
+        b.download_button("Download PowerPoint", ppt, f"Instagram-{name}.pptx",
                           "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-                          on_click="ignore",width="stretch")
+                          on_click="ignore", width="stretch")
         if st.button("Clear photo downloads"):
             del st.session_state.ig_result
             st.rerun()
