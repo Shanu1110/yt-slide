@@ -284,3 +284,44 @@ class TestSlides(unittest.TestCase):
         captions = " ".join(c.value for c in ui.caption)
         self.assertNotIn("Optional queue mode is enabled", captions)
         self.assertNotIn("owner's computer processes", captions)
+        browser_links = [b for b in ui.get("link_button") if b.proto.label == "Open Browser Capture"]
+        self.assertEqual(len(browser_links), 1)
+        self.assertIn("shanu1110.github.io/yt-slide", browser_links[0].proto.url)
+
+    def test_storyboard_draft_fallback_on_403_and_offline_worker(self):
+        from unittest.mock import MagicMock, patch
+        import remote_jobs
+        import yt_dlp
+
+        img = np.full((180, 320, 3), 255, np.uint8)
+        cv2.putText(img, "DRAFT ONE", (20, 100), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 0), 3)
+        ok, encoded = cv2.imencode(".jpg", img)
+        self.assertTrue(ok)
+        fake_draft = (app.FrameCollection([(0.0, encoded.tobytes())]), 60.0, 320, 180)
+        opts = dict(
+            frame_interval=0.5, pre_change_seconds=0.5, sensitivity=5,
+            start_seconds=0, end_seconds=0, filter_faces=False, trim_borders=False,
+            enable_perspective=False, deduplicate=True, ignore_presenter=False,
+            presenter_location="none", extract_ocr=False, fast_storyboard=True,
+            export_docx=True, include_video=True,
+        )
+        job = dict(lock=threading.Lock(), cancel_event=threading.Event(), status="running", stage="starting", progress=None, message="", result=None, timings={})
+        with patch.object(app, "download_video", side_effect=yt_dlp.utils.DownloadError("HTTP Error 403: Forbidden")), \
+                patch.object(app, "extract_storyboard_draft", return_value=fake_draft):
+            app._process_video_job("https://www.youtube.com/watch?v=-8gXWpRjVY8", opts.copy(), job)
+        self.assertEqual(job["status"], "complete", job["message"])
+        self.assertIn("320 × 180 storyboard draft", job["message"])
+        self.assertIsNone(job["result"]["video"])
+        self.assertTrue(job["result"]["docx"].is_file())
+        self.addCleanup(job["result"]["exports"].cleanup)
+
+        job2 = dict(lock=threading.Lock(), cancel_event=threading.Event(), status="running", stage="starting", progress=None, message="", result=None, timings={})
+        offline_resp = MagicMock()
+        offline_resp.json.return_value = {"online": False}
+        with patch.object(remote_jobs.requests, "get", return_value=offline_resp), \
+                patch.object(app, "extract_storyboard_draft", return_value=fake_draft) as draft_fn:
+            remote_jobs.remote_job("https://www.youtube.com/watch?v=-8gXWpRjVY8", opts.copy(), job2)
+            draft_fn.assert_called_once()
+        self.assertEqual(job2["status"], "complete", job2["message"])
+        self.assertIn("storyboard draft", job2["message"])
+        self.addCleanup(job2["result"]["exports"].cleanup)

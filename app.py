@@ -416,8 +416,8 @@ def _best_storyboard_and_stream(info):
     return storyboard, stream
 
 
-def extract_storyboard_candidates(url, start_seconds, end_seconds, options, cancel_event, progress_cb=None):
-    """Pass 1: fetch storyboard sheets and locate candidate unique slide timestamps."""
+def _fetch_storyboard_slides(url, start_seconds, end_seconds, options, cancel_event, progress_cb=None, require_stream=True):
+    """Fetch storyboard sprite sheets and return unique slide (timestamp, frame) tuples."""
     clean_url = _validate_youtube_url(url)
     opts = {
         "quiet": True, "noplaylist": True, "cachedir": False,
@@ -433,15 +433,14 @@ def extract_storyboard_candidates(url, start_seconds, end_seconds, options, canc
     if not 0 <= start_seconds < stop:
         raise ValueError("Choose an end time after the start time.")
     storyboard, stream = _best_storyboard_and_stream(info)
-    if not storyboard or not stream:
-        raise RuntimeError("No storyboard or direct 720p stream available.")
+    if not storyboard or (require_stream and not stream):
+        raise RuntimeError("No storyboard or direct video stream available.")
 
     rows, cols = int(storyboard["rows"]), int(storyboard["columns"])
     fragments = storyboard["fragments"]
     headers = dict(info.get("http_headers") or {})
     headers.update(storyboard.get("http_headers") or {})
 
-    # Map fragment time windows and keep only fragments intersecting [start_seconds, stop].
     windowed = []
     cursor = 0.0
     for frag in fragments:
@@ -495,7 +494,6 @@ def extract_storyboard_candidates(url, start_seconds, end_seconds, options, canc
         pre_change_seconds=options.get("pre_change_seconds", 0.5),
     )
     if options.get("deduplicate", True) and len(changed) >= 2:
-        # completed_slides expects a FrameCollection with .entries; wrap in-memory tiles.
         with tempfile.TemporaryDirectory(prefix="slidenotes-sb-") as sb_dir:
             entries = []
             for i, (ts, img) in enumerate(changed):
@@ -503,11 +501,22 @@ def extract_storyboard_candidates(url, start_seconds, end_seconds, options, canc
                 cv2.imwrite(str(p), img, [cv2.IMWRITE_JPEG_QUALITY, 90])
                 entries.append((ts, p))
             kept = completed_slides(FrameCollection(entries), presenter_mask, cancel_event)
-            timestamps = [ts for ts, _ in kept.entries]
+            kept_ts = {ts for ts, _ in kept.entries}
+            slides = [(ts, img) for ts, img in changed if ts in kept_ts]
     else:
-        timestamps = [ts for ts, _ in changed]
-    if not timestamps:
-        raise RuntimeError("No candidate timestamps found in storyboard.")
+        slides = changed
+    if not slides:
+        raise RuntimeError("No candidate slides found in storyboard.")
+    tile_h, tile_w = slides[0][1].shape[:2]
+    return slides, info, stream, duration, tile_w, tile_h
+
+
+def extract_storyboard_candidates(url, start_seconds, end_seconds, options, cancel_event, progress_cb=None):
+    """Pass 1: fetch storyboard sheets and locate candidate unique slide timestamps."""
+    slides, info, stream, duration, _tw, _th = _fetch_storyboard_slides(
+        url, start_seconds, end_seconds, options, cancel_event, progress_cb=progress_cb, require_stream=True
+    )
+    timestamps = [ts for ts, _ in slides]
     stream_headers = dict(info.get("http_headers") or {})
     stream_headers.update(stream.get("http_headers") or {})
     return (
@@ -519,6 +528,21 @@ def extract_storyboard_candidates(url, start_seconds, end_seconds, options, canc
         int(stream.get("width") or 1280),
         int(stream.get("height") or 720),
     )
+
+
+def extract_storyboard_draft(url, start_seconds, end_seconds, options, cancel_event, progress_cb=None):
+    """Fallback: export low-res (~320x180) storyboard slides without touching googlevideo.com."""
+    slides, _info, _stream, duration, tile_w, tile_h = _fetch_storyboard_slides(
+        url, start_seconds, end_seconds, options, cancel_event, progress_cb=progress_cb, require_stream=False
+    )
+    entries = []
+    for ts, img in slides:
+        ok, encoded = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 92])
+        if ok:
+            entries.append((ts, encoded.tobytes()))
+    if not entries:
+        raise RuntimeError("Could not encode storyboard slides.")
+    return FrameCollection(entries), duration, tile_w, tile_h
 
 
 def grab_remote_frames(stream_url, http_headers, timestamps, options, cancel_event, progress_cb=None):
@@ -1298,7 +1322,8 @@ def _process_video_job(url, options, job):
 
         with tempfile.TemporaryDirectory(prefix="yt-slide-job-") as temp_dir:
             upload = options.pop("upload", None)
-            include_video = bool(options.get("include_video", False)) and upload is None and not url.startswith("upload:")
+            draft_mode = bool(options.get("storyboard_draft_only", False)) and upload is None and not url.startswith("upload:")
+            include_video = bool(options.get("include_video", False)) and upload is None and not url.startswith("upload:") and not draft_mode
             want_docx = bool(options.get("export_docx", False))
             should_ocr = bool(options.get("extract_ocr", False) or want_docx)
             use_storyboard = (
@@ -1307,6 +1332,7 @@ def _process_video_job(url, options, job):
                 and bool(options.get("fast_storyboard", False))
                 and bool(options.get("deduplicate", True))
                 and not include_video
+                and not draft_mode
             )
             source_size = ""
             video_path = None
@@ -1314,6 +1340,19 @@ def _process_video_job(url, options, job):
             interval = options["frame_interval"]
             unique_slides = None
             presenter_mask = None
+            draft_note = ""
+
+            if draft_mode:
+                set_stage("building storyboard draft preview")
+                def draft_progress(fraction):
+                    _update_job(job, progress=fraction, message=f"{fraction * 100:.0f}% of storyboard read")
+                unique_slides, duration, tw, th = extract_storyboard_draft(
+                    url, options.get("start_seconds", 0), options.get("end_seconds", 0),
+                    options, job["cancel_event"], progress_cb=draft_progress,
+                )
+                source_size = f"{tw} × {th} storyboard draft · "
+                if options.get("include_video", False):
+                    draft_note = " (video download needs 720p worker or local mode)"
 
             if use_storyboard:
                 try:
@@ -1506,12 +1545,16 @@ def _process_video_job(url, options, job):
             _check_cancelled(job["cancel_event"])
             timings[stage] = timings.get(stage, 0) + time.monotonic() - stage_started
             stage = None
-            sample_label = "storyboard → 720p" if "fast storyboard" in source_size else f"sampled every {interval:g}s"
+            sample_label = (
+                "storyboard draft"
+                if "storyboard draft" in source_size
+                else ("storyboard → 720p" if "fast storyboard" in source_size else f"sampled every {interval:g}s")
+            )
             _update_job(
                 job,
                 status="complete",
                 progress=1.0,
-                message=f"{source_size}{len(slide_texts)} slides exported · {sample_label}.",
+                message=f"{source_size}{len(slide_texts)} slides exported · {sample_label}.{draft_note}",
                 result={
                     "url": url,
                     "slide_texts": slide_texts,
@@ -1529,18 +1572,70 @@ def _process_video_job(url, options, job):
     except (youtube_dl.utils.DownloadError, youtube_dl.utils.ExtractorError) as error:
         logger.warning("yt-dlp failed while %s: %s", stage, error)
         reason = str(error).lower()
+        blocked = any(token in reason for token in ("bot", "sign in", "only images are available", "403", "format"))
+        if blocked and not url.startswith("upload:") and not options.get("storyboard_draft_only", False):
+            # Fall back automatically to low-res storyboard draft so visitors still get slides instead of 403.
+            try:
+                set_stage("building storyboard draft fallback")
+                def fb_progress(fraction):
+                    _update_job(job, progress=fraction, message=f"{fraction * 100:.0f}% of storyboard read")
+                draft_slides, draft_duration, tw, th = extract_storyboard_draft(
+                    url, options.get("start_seconds", 0), options.get("end_seconds", 0),
+                    options, job["cancel_event"], progress_cb=fb_progress,
+                )
+                should_ocr = bool(options.get("extract_ocr", False) or options.get("export_docx", False))
+                exports = tempfile.TemporaryDirectory(prefix="slidenotes-exports-")
+                exports_dir = Path(exports.name)
+                slide_texts, parts = export_parts(
+                    draft_slides.entries, exports_dir, should_ocr, job,
+                    single=options.get("deduplicate", True),
+                    gemini_key=options.get("gemini_key", ""),
+                    gemini_model=options.get("gemini_model", ""),
+                )
+                docx_path = None
+                if options.get("export_docx", False):
+                    docx_path = exports_dir / "slides.docx"
+                    docx_path.write_bytes(create_docx(slide_texts, source_url=url))
+                timings[stage] = timings.get(stage, 0) + time.monotonic() - stage_started
+                stage = None
+                video_note = " Video download requires Browser Capture or local mode." if options.get("include_video", False) else ""
+                _update_job(
+                    job,
+                    status="complete",
+                    progress=1.0,
+                    message=(
+                        f"{tw} × {th} storyboard draft · {len(slide_texts)} slides exported "
+                        f"(full 720p blocked on this cloud IP — use Browser Capture or Upload MP4 for sharp 720p).{video_note}"
+                    ),
+                    result={
+                        "url": url,
+                        "slide_texts": slide_texts,
+                        "parts": parts,
+                        "docx": docx_path,
+                        "video": None,
+                        "exports": exports,
+                        "timings": timings,
+                        "duration": draft_duration,
+                    },
+                )
+                exports = None
+                return
+            except ProcessingCancelled:
+                raise
+            except Exception as fb_err:
+                logger.warning("Storyboard draft fallback also failed: %s", fb_err)
         if "bot" in reason or "sign in" in reason:
-            detail = "YouTube requires sign-in from this cloud IP. Use Upload MP4, try again later, or enable the optional local worker queue."
+            detail = "YouTube requires sign-in from this cloud IP. Use Browser Capture, Upload MP4, or enable the optional local worker queue."
         elif "only images are available" in reason:
-            detail = "YouTube only exposed storyboard thumbnails (no video stream) to this cloud IP. Download the video on your device and use Upload MP4, or re-enable the Render + local worker queue (SLIDENOTES_QUEUE=1)."
+            detail = "YouTube only exposed storyboard thumbnails to this cloud IP. Use Browser Capture or Upload MP4 for full 720p."
         elif "403" in reason:
-            detail = "YouTube denied access to the video stream (403). Use Upload MP4 or enable the optional local worker queue."
+            detail = "YouTube denied access to the video stream (403). Use Browser Capture, Upload MP4, or enable the optional local worker queue."
         elif "format" in reason:
-            detail = "YouTube did not expose a playable video format to this cloud IP (likely IP restriction or missing player format). Try Upload MP4, another video, or re-enable SLIDENOTES_QUEUE=1."
+            detail = "YouTube did not expose a playable video format to this cloud IP. Use Browser Capture, Upload MP4, or enable SLIDENOTES_QUEUE=1."
         elif "429" in reason:
             detail = "YouTube is limiting requests. Please try again later."
         else:
-            detail = "YouTube could not deliver this video directly. Use Upload MP4 if this keeps happening."
+            detail = "YouTube could not deliver this video directly. Use Browser Capture or Upload MP4."
         _update_job(job, status="error", message=detail)
     except Exception as error:
         logger.exception("Video processing failed while %s", stage)
@@ -1589,8 +1684,19 @@ def render_video(source):
             help=f"Choose a tutorial with a 720p stream. Up to {MAX_DOWNLOAD_BYTES // 1024**3} GB and {MAX_HOURS} hours.",
         ).strip()
     use_queue = source == "YouTube" and _config_value("SLIDENOTES_QUEUE", "0") == "1"
+    if source == "YouTube":
+        browser_base = _config_value("SLIDENOTES_BROWSER_URL", "https://shanu1110.github.io/yt-slide/")
+        browser_url = browser_base
+        try:
+            vid = _validate_youtube_url(youtube_url).split("=")[-1]
+            browser_url = browser_base + ("&" if "?" in browser_base else "?") + f"video={vid}"
+        except ValueError:
+            pass
+        bc_left, bc_right = st.columns([2.2, 1], vertical_alignment="center")
+        bc_left.caption("No 403 & no laptop needed: capture crisp slides directly in Chrome or Edge using your own browser tab.")
+        bc_right.link_button("Open Browser Capture", browser_url, icon=":material/open_in_new:", width="stretch")
     if use_queue:
-        st.caption("Optional queue mode is enabled. The owner's computer processes public links one at a time. Downloads expire in 1 hour.")
+        st.caption("Owner worker queue is enabled. If the worker is offline, YouTube links automatically fall back to a 320×180 storyboard draft.")
     deduplicate = st.radio(
         "Capture mode", ["Unique slides", "Every step"], horizontal=True, key="modes",
         help="Unique slides creates one PDF and one PowerPoint. Every step also samples continuous motion every 10 seconds and splits files every 100 captures.",

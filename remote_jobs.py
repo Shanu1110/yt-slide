@@ -5,14 +5,29 @@ import requests
 from job_settings import BASE, validated
 
 
+def _run_storyboard_fallback(url, options, job):
+    from app import _process_video_job, _update_job
+    _update_job(job, stage="worker offline — building storyboard draft", progress=None, message="")
+    fallback_opts = dict(options, storyboard_draft_only=True)
+    _process_video_job(url, fallback_opts, job)
+
+
 def remote_job(url, options, job):
     """Run in the background so a sleeping relay never blocks the app UI."""
     from app import _update_job, _validate_youtube_url
     try:
         data = validated(dict(options, video=_validate_youtube_url(url).split("=")[-1]))
+        try:
+            health = requests.get(BASE + "/health", timeout=8).json()
+            if not health.get("online"):
+                _run_storyboard_fallback(url, options, job)
+                return
+        except requests.RequestException:
+            _run_storyboard_fallback(url, options, job)
+            return
         response = requests.post(BASE + "/jobs", json=data, timeout=100)
         if response.status_code == 429:
-            _update_job(job, status="error", message="The free queue is full. Try again later.")
+            _update_job(job, status="error", message="The free queue is full. Try Browser Capture or Upload MP4.")
             return
         response.raise_for_status()
         key = response.json()["id"]
@@ -39,7 +54,7 @@ def remote_job(url, options, job):
                 availability = requests.get(BASE + "/health", timeout=15).json()
                 if not availability["online"]:
                     requests.delete(endpoint, timeout=10)
-                    _update_job(job, status="error", message="The 720p processor is offline. Please try later.")
+                    _run_storyboard_fallback(url, options, job)
                     return
             if state == "complete":
                 _update_job(
@@ -56,7 +71,7 @@ def remote_job(url, options, job):
                 return
             _update_job(job, stage=current["message"], progress=current["progress"])
     except Exception:
-        _update_job(job, status="error", message="The free processing service could not be reached. Try again in a few minutes.")
+        _run_storyboard_fallback(url, options, job)
 
 
 def show_downloads(job):
