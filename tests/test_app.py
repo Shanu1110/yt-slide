@@ -14,7 +14,7 @@ class TestSlides(unittest.TestCase):
     def test_youtube_defaults_to_unique_full_frames(self):
         from streamlit.testing.v1 import AppTest
 
-        ui = AppTest.from_file(str(Path(__file__).with_name("app.py"))).run(timeout=30)
+        ui = AppTest.from_file(str(Path(__file__).resolve().parent.parent / "app.py")).run(timeout=30)
         self.assertFalse(ui.exception)
         self.assertEqual(ui.radio(key="sources").value, "YouTube")
         self.assertEqual(ui.radio(key="modes").value, "Unique slides")
@@ -279,7 +279,7 @@ class TestSlides(unittest.TestCase):
             with patch.object(app.st, "secrets", {"GEMINI_API_KEY": "from-secret"}):
                 os.environ.pop("GEMINI_API_KEY", None)
                 self.assertEqual(app._config_value("GEMINI_API_KEY", ""), "from-secret")
-        ui = AppTest.from_file(str(Path(__file__).with_name("app.py"))).run(timeout=30)
+        ui = AppTest.from_file(str(Path(__file__).resolve().parent.parent / "app.py")).run(timeout=30)
         self.assertFalse(ui.exception)
         captions = " ".join(c.value for c in ui.caption)
         self.assertNotIn("Optional queue mode is enabled", captions)
@@ -311,6 +311,9 @@ class TestSlides(unittest.TestCase):
             app._process_video_job("https://www.youtube.com/watch?v=-8gXWpRjVY8", opts.copy(), job)
         self.assertEqual(job["status"], "complete", job["message"])
         self.assertIn("320 × 180 storyboard draft", job["message"])
+        self.assertTrue(job["result"]["is_fallback"])
+        self.assertIn("shanu1110.github.io/yt-slide", job["result"]["browser_url"])
+        self.assertIn("video=-8gXWpRjVY8", job["result"]["browser_url"])
         self.assertIsNone(job["result"]["video"])
         self.assertTrue(job["result"]["docx"].is_file())
         self.addCleanup(job["result"]["exports"].cleanup)

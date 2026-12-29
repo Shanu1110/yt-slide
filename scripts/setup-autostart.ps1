@@ -3,6 +3,7 @@ $ErrorActionPreference = "Stop"
 
 $startupDir = [Environment]::GetFolderPath("Startup")
 $shortcutPath = Join-Path $startupDir "SlideNotesWorker.lnk"
+$projectRoot = Split-Path -Parent $PSScriptRoot
 $workerScript = Join-Path $PSScriptRoot "manage-worker.ps1"
 
 if ($Action -eq "uninstall") {
@@ -20,7 +21,7 @@ if ($Action -eq "install") {
     $shortcut = $shell.CreateShortcut($shortcutPath)
     $shortcut.TargetPath = "powershell.exe"
     $shortcut.Arguments = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$workerScript`" start"
-    $shortcut.WorkingDirectory = $PSScriptRoot
+    $shortcut.WorkingDirectory = $projectRoot
     $shortcut.WindowStyle = 7
     $shortcut.Description = "Start SlideNotes background worker silently on login"
     $shortcut.Save()

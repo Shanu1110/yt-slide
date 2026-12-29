@@ -1550,6 +1550,7 @@ def _process_video_job(url, options, job):
                 if "storyboard draft" in source_size
                 else ("storyboard → 720p" if "fast storyboard" in source_size else f"sampled every {interval:g}s")
             )
+            is_fallback = "storyboard draft" in source_size
             _update_job(
                 job,
                 status="complete",
@@ -1564,6 +1565,8 @@ def _process_video_job(url, options, job):
                     "exports": exports,
                     "timings": timings,
                     "duration": duration,
+                    "is_fallback": is_fallback,
+                    "browser_url": _browser_capture_url(url) if is_fallback else None,
                 },
             )
             exports = None  # Session now owns the temporary files.
@@ -1616,6 +1619,8 @@ def _process_video_job(url, options, job):
                         "exports": exports,
                         "timings": timings,
                         "duration": draft_duration,
+                        "is_fallback": True,
+                        "browser_url": _browser_capture_url(url),
                     },
                 )
                 exports = None
@@ -1636,7 +1641,8 @@ def _process_video_job(url, options, job):
             detail = "YouTube is limiting requests. Please try again later."
         else:
             detail = "YouTube could not deliver this video directly. Use Browser Capture or Upload MP4."
-        _update_job(job, status="error", message=detail)
+        fallback_url = _browser_capture_url(url) if not url.startswith("upload:") else None
+        _update_job(job, status="error", message=detail, fallback_url=fallback_url)
     except Exception as error:
         logger.exception("Video processing failed while %s", stage)
         detail = str(error) if isinstance(error, ValueError) or not HOSTED else "Try a shorter MP4 upload. Some YouTube videos are unavailable from this server."
@@ -1651,6 +1657,32 @@ def _process_video_job(url, options, job):
             exports.cleanup()
 
 
+def _browser_capture_url(url=""):
+    """Build the GitHub Pages Browser Capture URL, pre-filling ?video=<id> when valid."""
+    base = _config_value("SLIDENOTES_BROWSER_URL", "https://shanu1110.github.io/yt-slide/")
+    if url and not str(url).startswith("upload:"):
+        try:
+            vid = _validate_youtube_url(url).split("=")[-1]
+            return base + ("&" if "?" in base else "?") + f"video={vid}"
+        except ValueError:
+            pass
+    return base
+
+
+def _trigger_browser_redirect(browser_url, job_id):
+    """Attempt a one-time seamless handoff to Browser Capture on fallback."""
+    if st.session_state.get("redirected_job_id") == job_id:
+        return
+    st.session_state["redirected_job_id"] = job_id
+    import json
+    import streamlit.components.v1 as components
+    safe_url = json.dumps(browser_url)
+    components.html(
+        f"<script>try{{window.open({safe_url}, '_blank', 'noopener');}}catch(e){{}}</script>",
+        height=0,
+    )
+
+
 def main():
     st.session_state.setdefault("processed_url", None)
     st.session_state.setdefault("slide_texts", None)
@@ -1658,7 +1690,7 @@ def main():
 
     import interface
     st.set_page_config(page_title="SlideNotes", page_icon=":material/layers:", layout="wide")
-    st.html(Path(__file__).with_name("style.css"))
+    st.html(Path(__file__).with_name("assets") / "style.css")
     interface.header()
     with st.container(key="workspace"):
         source = interface.sources()
@@ -1685,13 +1717,7 @@ def render_video(source):
         ).strip()
     use_queue = source == "YouTube" and _config_value("SLIDENOTES_QUEUE", "0") == "1"
     if source == "YouTube":
-        browser_base = _config_value("SLIDENOTES_BROWSER_URL", "https://shanu1110.github.io/yt-slide/")
-        browser_url = browser_base
-        try:
-            vid = _validate_youtube_url(youtube_url).split("=")[-1]
-            browser_url = browser_base + ("&" if "?" in browser_base else "?") + f"video={vid}"
-        except ValueError:
-            pass
+        browser_url = _browser_capture_url(youtube_url)
         bc_left, bc_right = st.columns([2.2, 1], vertical_alignment="center")
         bc_left.caption("No 403 & no laptop needed: capture crisp slides directly in Chrome or Edge using your own browser tab.")
         bc_right.link_button("Open Browser Capture", browser_url, icon=":material/open_in_new:", width="stretch")
@@ -1943,6 +1969,16 @@ def render_video(source):
                 st.session_state["slide_texts"] = result["slide_texts"]
                 st.rerun(scope="app")
             st.success(message)
+            if result and result.get("is_fallback") and result.get("browser_url"):
+                st.info("Want sharp 720p slides? Continue directly in Browser Capture with this video pre-filled.")
+                st.link_button(
+                    "Continue in Browser Capture (720p, no 403)",
+                    result["browser_url"],
+                    type="primary",
+                    icon=":material/open_in_new:",
+                    width="stretch",
+                )
+                _trigger_browser_redirect(result["browser_url"], job["id"])
 
             st.caption(
                 "Stage times: "
@@ -1955,6 +1991,16 @@ def render_video(source):
             st.warning(message)
         elif status == "error":
             st.error(message)
+            fallback_url = job.get("fallback_url")
+            if fallback_url:
+                st.link_button(
+                    "Continue in Browser Capture (720p, no 403)",
+                    fallback_url,
+                    type="primary",
+                    icon=":material/open_in_new:",
+                    width="stretch",
+                )
+                _trigger_browser_redirect(fallback_url, job["id"])
     if job_running or current_job is not None:
         render_video_job()
 

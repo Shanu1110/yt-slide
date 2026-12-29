@@ -1,9 +1,10 @@
 param([ValidateSet("start","stop","status")] [string] $Action = "status")
 $ErrorActionPreference = "Stop"
-$state = Join-Path $PSScriptRoot ".worker"
+$root = Split-Path -Parent $PSScriptRoot
+$state = Join-Path $root ".worker"
 $marker = Join-Path $state "stop"
 $pidFile = Join-Path $state "worker.pid"
-$python = Join-Path $PSScriptRoot ".venv\Scripts\python.exe"
+$python = Join-Path $root ".venv\Scripts\python.exe"
 $running = $false
 if (Test-Path -LiteralPath $pidFile) {
     $workerId = [int](Get-Content -LiteralPath $pidFile -First 1)
@@ -20,7 +21,7 @@ if ($Action -eq "stop") {
 if ($Action -eq "start" -and !$running) {
     if (!(Test-Path -LiteralPath (Join-Path $state "token"))) { throw "This PC has no worker credential." }
     if (Test-Path -LiteralPath $marker) { Remove-Item -LiteralPath $marker }
-    $workerProcess = Start-Process -FilePath $python -WorkingDirectory $PSScriptRoot -ArgumentList "-X","utf8","owner_worker.py" -WindowStyle Hidden -PassThru -RedirectStandardError (Join-Path $state "errors.log") -RedirectStandardOutput (Join-Path $state "output.log")
+    $workerProcess = Start-Process -FilePath $python -WorkingDirectory $root -ArgumentList "-X","utf8","owner_worker.py" -WindowStyle Hidden -PassThru -RedirectStandardError (Join-Path $state "errors.log") -RedirectStandardOutput (Join-Path $state "output.log")
     $workerProcess.Id | Set-Content -LiteralPath $pidFile
     $running = $true
 }
