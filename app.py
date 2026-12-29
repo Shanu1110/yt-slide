@@ -1015,8 +1015,8 @@ def render_video(source):
         with opt_col2:
             trim_borders = st.checkbox(
                 "Trim black letterbox borders",
-                value=True,
-                help="Automatically removes black bars around slides.",
+                value=source == "Upload MP4",
+                help="Cropping can change the image dimensions. Leave this off to keep the full YouTube frame.",
             )
             enable_perspective = st.checkbox(
                 "Perspective correction (for filmed projector screens)",

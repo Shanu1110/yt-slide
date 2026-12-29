@@ -11,6 +11,16 @@ import app
 
 
 class TestSlides(unittest.TestCase):
+    def test_youtube_defaults_to_unique_full_frames(self):
+        from streamlit.testing.v1 import AppTest
+
+        ui = AppTest.from_file(str(Path(__file__).with_name("app.py"))).run(timeout=30)
+        self.assertFalse(ui.exception)
+        self.assertEqual(ui.radio(key="sources").value, "YouTube")
+        self.assertEqual(ui.radio(key="modes").value, "Unique slides")
+        trim = next(c for c in ui.checkbox if c.label == "Trim black letterbox borders")
+        self.assertFalse(trim.value)
+
     def test_upload(self):
         with tempfile.TemporaryDirectory() as folder:
             video = Path(folder) / "demo.mp4"
